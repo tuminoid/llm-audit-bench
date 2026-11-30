@@ -1,9 +1,10 @@
 # Contributing
 
-This repository holds two measurement harnesses and their protocol
-documents. Contributions are welcome when they sharpen the measurements,
-the protocol text, or the tooling around them -- and unwelcome when they
-grow the scope. Read the invariants below before writing code.
+This repository holds two measurement harnesses, their protocol
+documents, and the renderer that turns their row projections into a
+consumer's results tables. Contributions are welcome when they sharpen
+the measurements, the protocol text, or the tooling around them -- and
+unwelcome when they grow the scope. Read the invariants below before writing code.
 
 ## Development setup
 
@@ -26,6 +27,7 @@ itself has no dependencies. All tasks run through make:
 | -- | -- |
 | `src/audit_bench.py` | AuditBench v3 harness and the `audit-bench` CLI |
 | `src/capability_check.py` | Capability Check v3 harness and the `capability-check` CLI |
+| `src/results_record.py` | Imports row projections into a consumer's result records and renders its tables |
 | `tests/` | Unit tests (stdlib `unittest`) |
 | `docs/PROTOCOL.md` | Canonical AuditBench v3 protocol document |
 | `docs/CAPABILITY.md` | Canonical Capability Check v3 protocol document |
@@ -39,11 +41,13 @@ to their runtime adapters on remote hosts. That imposes rules a change
 must not break:
 
 - Runtime code is Python standard library only. uv and `pyproject.toml`
-  are development tooling; a third-party import in either module is a
+  are development tooling; a third-party import in any module is a
   defect, not a convenience.
 - The modules stay plain single files under `src/` with their current
   names. No renames, no splitting into packages.
-- `audit_bench.py` and `capability_check.py` never import each other.
+- `audit_bench.py` and `capability_check.py` never import each other;
+  `results_record.py` reaches them only through their row-projection CLI
+  and holds no machine, runtime or model data of its own.
 - Workload logic lives only in `audit_bench.py`: prompt generation,
   target sizes, sample counts, stream counts, validation, metrics, and
   the JSON schema. Capability fixtures and pass conditions live only in

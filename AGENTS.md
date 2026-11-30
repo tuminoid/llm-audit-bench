@@ -5,16 +5,19 @@ safety rules already apply.
 
 ## Scope
 
-This repository holds exactly two things: the shared benchmark and
+This repository holds exactly three things: the shared benchmark and
 capability harnesses (`audit_bench.py`, `capability_check.py` and their
-tests) and their protocol documents ([docs/PROTOCOL.md](docs/PROTOCOL.md),
-[docs/CAPABILITY.md](docs/CAPABILITY.md)).
+tests), their protocol documents ([docs/PROTOCOL.md](docs/PROTOCOL.md),
+[docs/CAPABILITY.md](docs/CAPABILITY.md)), and `results_record.py`, which
+imports the harnesses' row projections into a consumer's result records
+and renders the consumer's results tables.
 
 It never holds: measured results, campaign records, host inventories,
 hostnames or hardware details of real machines, runtime launchers, or model
 configurations. Those live in the serving-configuration repositories. A
 change that adds any of them here is wrong regardless of how convenient it
-is.
+is. `results_record.py` holds none of them either: the consumer supplies
+its records, pages, runtime map and valid profiles.
 
 ## Compatibility contract
 
@@ -23,9 +26,10 @@ Consumers depend on this repository in two ways:
 - **Sibling checkout**: a serving repository points `PYTHONPATH` (or an
   explicit path variable) at this checkout's `src/` directory and imports
   `audit_bench` and `capability_check` directly.
-- **Adjacent copy**: remote deploys rsync the two module files next to the
-  runtime adapters, where Python's script-directory path entry resolves
-  them.
+- **Adjacent copy**: remote deploys rsync the two harness module files
+  next to the runtime adapters, where Python's script-directory path entry
+  resolves them. `results_record.py` is consumed from a sibling checkout
+  only.
 
 Both modes impose hard rules:
 
@@ -33,10 +37,11 @@ Both modes impose hard rules:
   names. Moving or renaming them is a breaking change for every consumer.
 - Runtime code is Python standard library only. uv and `pyproject.toml`
   manage the development environment and CLI entry points; they must never
-  become import-time requirements. A third-party import in either module is
+  become import-time requirements. A third-party import in any module is
   a defect.
 - Each module stays self-contained: `audit_bench.py` and
-  `capability_check.py` do not import each other.
+  `capability_check.py` do not import each other, and `results_record.py`
+  reaches them only through their `--show FILE --format row` CLI.
 
 ## Where logic lives
 

@@ -1,6 +1,6 @@
 [project]
 name = "llm-audit-bench"
-version = "3.0.0"
+version = "3.1.0"
 description = "AuditBench v3 serving benchmark and Capability Check v3 model gate for OpenAI-compatible LLM endpoints"
 readme = "README.md"
 license = "Apache-2.0"
@@ -16,8 +16,8 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 # The modules stay importable as plain files under src/: consumers add
-# <checkout>/src to PYTHONPATH or rsync the two files next to their
+# <checkout>/src to PYTHONPATH or rsync the two harness files next to their
 # adapters, so they must remain single self-contained modules.
 [tool.setuptools]
 package-dir = {"" = "src"}
-py-modules = ["audit_bench", "capability_check"]
+py-modules = ["audit_bench", "capability_check", "results_record"]
