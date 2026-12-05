@@ -1857,6 +1857,9 @@ class SessionRowTest(unittest.TestCase):
         self.assertEqual(row["optimal_streams"], 1)
         self.assertEqual(row["optimal_streams_source"], "derived")
         self.assertEqual(row["streams"]["1"]["sessions_per_hour"], 6.74)
+        self.assertEqual(row["streams"]["1"]["sessions_per_hour_range"],
+                         [6.5, 7.0])
+        self.assertIsNone(row["measured"])
         self.assertIsNone(row["reference"])
         self.assertEqual(row["model_identity"], "abc")
         self.assertEqual(row["artifact"], "x_session.json")
@@ -1881,6 +1884,16 @@ class SessionRowTest(unittest.TestCase):
         row = session_row(document)
         self.assertEqual(row["reference"], {"pp512": 1561.0, "tg128": 105.8})
         self.assertEqual(row["model_identity"], "r" * 40)
+
+    def test_the_row_dates_its_run_and_tolerates_a_median_only_rate(self):
+        document = session_document()
+        document["metadata"]["started_at_utc"] = "2026-12-04T10:14:08+00:00"
+        by_streams = document["audit_session"]["by_streams"]
+        by_streams["1"] = {**by_streams["1"],
+                           "sessions_per_hour": {"median": 6.74}}
+        row = session_row(document)
+        self.assertEqual(row["measured"], "2026-12-04")
+        self.assertIsNone(row["streams"]["1"]["sessions_per_hour_range"])
 
     def test_a_stored_operating_point_is_read_not_derived(self):
         row = session_row(session_document(optimal_streams=None))

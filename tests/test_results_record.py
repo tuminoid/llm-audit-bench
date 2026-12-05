@@ -16,7 +16,8 @@ PAGE = ("# hw\n\n<!-- results:audit -->\n<!-- /results:audit -->\n\n"
 
 def session(runtime="ollama", tag="model-a", identity="a", artifact="s1.json"):
     return {"runtime": runtime, "tag": tag, "model_identity": identity, "artifact": artifact,
-            "configured_context": 131072, "active_slots": 1, "kv_pool_tokens": 131072,
+            "model": "m:tag", "configured_context": 131072, "active_slots": 1,
+            "kv_pool_tokens": 131072,
             "optimal_streams": 1, "reference": None, "publishable": True,
             "publication_reasons": [],
             "streams": {"1": {"sessions_per_hour": 4.0, "sessions": 2, "sessions_incomplete": 0,
@@ -103,8 +104,10 @@ class ResultsRecordTest(unittest.TestCase):
         text = results_record.pages(self.here)[self.here / "hw.md"]
         row = next(line for line in text.splitlines() if line.startswith("| 1 |"))
         self.assertIn("| Ollama |", row)
-        self.assertIn("131,072 allocated", row)
-        self.assertIn("| Ollama | `model-a` | yes |", text)
+        self.assertIn("| 4.00 @1x |", row)
+        self.assertIn("131,072 allocated", text)
+        self.assertIn("| `model-a` | yes |", text)
+        self.assertIn("<details>", text)
 
     def test_render_refuses_unset_hand_fields_and_a_directory_without_pages(self):
         self.run_import("session", session())
@@ -134,6 +137,66 @@ class ResultsRecordTest(unittest.TestCase):
         self.assertFalse(results_record.ranked(record(publishable=False)))
         self.assertFalse(results_record.ranked(record(optimal=None)))
         self.assertFalse(results_record.ranked({**record(), "capability": None}))
+
+
+def ranked_entry(rate, low, high, vuln=0.5, rate_1x=None, optimal=1):
+    streams = {"1": {"sessions_per_hour": rate if rate_1x is None else rate_1x,
+                     "sessions_per_hour_range": [low, high] if optimal == 1 else None,
+                     "sessions": 2, "sessions_incomplete": 0,
+                     "output_tokens_per_session": 1.0, "prefill_tokens_per_second": 1.0,
+                     "report_decode_tokens_per_second": 1.0}}
+    if optimal != 1:
+        streams[str(optimal)] = {**streams["1"], "sessions_per_hour": rate,
+                                 "sessions_per_hour_range": [low, high]}
+    aptitude = {"scored": True, "vuln_score": vuln, "interval": [vuln - 0.3, vuln + 0.3],
+                "sound_samples": 8, "judged_samples": 8}
+    return {**record(), "session": {**session(), "streams": streams, "optimal_streams": optimal},
+            "capability": {**capability(), "audit_aptitude": aptitude}}
+
+
+class RenderTest(unittest.TestCase):
+    def test_a_row_whose_range_reaches_the_one_above_ties_with_it(self):
+        profiles = {"ollama/a": ranked_entry(10.0, 9.5, 10.5),
+                    "ollama/b": ranked_entry(9.6, 9.0, 9.8),
+                    "ollama/c": ranked_entry(5.0, 4.9, 5.1)}
+        lines = results_record.audit_table(RUNTIMES, profiles)
+        ranks = [line.split(" | ")[0] for line in lines if line.startswith("| ") and "`" in line][:3]
+        self.assertEqual(ranks, ["| 1", "| =1", "| 3"])
+
+    def test_a_row_that_cannot_rank_says_why(self):
+        failed = ranked_entry(20.0, 19.0, 21.0)
+        failed["capability"] = {**failed["capability"], "status": "failed",
+                                "failed_checks": ["clean_rate"]}
+        lines = results_record.audit_table(RUNTIMES, {"ollama/a": failed})
+        self.assertIn("| `a` | Ollama | 20.00 @1x | Capability Check failed (clean_rate) |",
+                      lines)
+
+    def test_picks_follow_rate_range_and_score(self):
+        profiles = {"ollama/fast": ranked_entry(30.0, 29.0, 31.0, vuln=0.3, rate_1x=12.0,
+                                                optimal=4),
+                    "ollama/near": ranked_entry(29.5, 28.0, 30.0, vuln=0.3),
+                    "ollama/good": ranked_entry(8.0, 7.0, 9.0, vuln=0.8)}
+        text = " ".join(results_record.picks(RUNTIMES, profiles))
+        self.assertIn("parallel:** `fast` (Ollama), 30.00 sessions/h at 4", text)
+        self.assertIn("range: `near` (Ollama)", text)
+        self.assertIn("fastest:** `near` (Ollama), 29.50", text)
+        self.assertIn("score:** `good` (Ollama), +0.80", text)
+
+    def test_exceptions_name_only_what_is_not_a_plain_pass(self):
+        plain = {**capability(), "features": {"json_schema": "supported"}}
+        self.assertEqual(results_record.exceptions(plain), "none")
+        odd = {**capability(), "features": {"thinking_disabled": "untested",
+                                            "json_schema": "broken"},
+               "unaided_document": "json_only", "schema_enforcement": "enforced"}
+        self.assertEqual(results_record.exceptions(odd),
+                         "thinking off untested; unaided document json_only; "
+                         "schema enforced (broken)")
+
+    def test_a_row_without_a_range_or_date_shows_dashes_and_the_artifact_date(self):
+        entry = {**record(), "session": {**session(artifact="20261204T101408_x.json")},
+                 "capability": capability()}
+        self.assertEqual(results_record.range_text(entry["session"], 1), "--")
+        self.assertEqual(results_record.measured(entry["session"]), "2026-12-04")
 
 
 if __name__ == "__main__":
