@@ -5,7 +5,10 @@ source of one machine's results, one record per profile, a session part and
 a capability part, each the harnesses' own row projection (`--show FILE
 --format row`) of a retained document, plus hand-set fields an import never
 touches. `<slug>.md` is hand-written prose with the tables rendered between
-`<!-- results:NAME -->` markers. `runtimes.json` in the same directory maps
+`<!-- results:NAME -->` markers, NAME one of the tables `TABLES` renders:
+the rule-made usage picks, the audit ranking, the interactive profiles and
+the capability results, each narrow, with its long columns in collapsed
+`<details>` tables. `runtimes.json` in the same directory maps
 each runtime the consumer serves to its display label:
 
     {"vllm": {"label": "vLLM", "harness": "vllm-cuda"},
@@ -28,6 +31,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import textwrap
 
 # Hand-set per profile; an import creates them empty and never overwrites them.
 HAND = ("role", "tier", "engine", "campaign", "note")
@@ -104,15 +108,23 @@ def import_row(directory: Path, slug: str, file: str, profiles: list[str]) -> No
 
 
 # --- rendering ---
+#
+# A page reads on a normal screen: each table keeps to a few short columns,
+# the long or diagnostic ones (artifact names, models, per-stream rates, the
+# feature grid) go into collapsed detail tables, and rows that do not rank
+# get a table of their own with the reason.
 
 def number(value, places: int) -> str:
     return "--" if value is None else f"{value:,.{places}f}"
 
 
+def ordered(streams: dict) -> list[tuple[str, dict]]:
+    return sorted(streams.items(), key=lambda item: int(item[0]))
+
+
 def streams_text(streams: dict, field: str, places: int, skip=None) -> str:
     cells = [f"{count}x {number(section[field], places)}"
-             for count, section in sorted(streams.items(), key=lambda item: int(item[0]))
-             if count != skip]
+             for count, section in ordered(streams) if count != skip]
     return ", ".join(cells) or "--"
 
 
@@ -123,7 +135,7 @@ def at_1x(session: dict, field: str, places: int) -> str:
 
 def complete(session: dict) -> str:
     cells = [(count, f"{section['sessions'] - section['sessions_incomplete']}/{section['sessions']}")
-             for count, section in sorted(session["streams"].items(), key=lambda item: int(item[0]))]
+             for count, section in ordered(session["streams"])]
     return cells[0][1] if len(cells) == 1 else ", ".join(f"{count}x {text}" for count, text in cells)
 
 
@@ -134,12 +146,7 @@ def kv_pool(entry: dict, session: dict) -> str:
 
 def reference(session: dict) -> str:
     ref = session["reference"]
-    return f"{number(ref['pp512'], 0)} / {number(ref['tg128'], 1)}" if ref else "unavailable"
-
-
-def publishable(session: dict) -> str:
-    reasons = ", ".join(session["publication_reasons"])
-    return "yes" if session["publishable"] else f"no ({reasons})" if reasons else "no"
+    return f"{number(ref['pp512'], 0)} / {number(ref['tg128'], 1)}" if ref else "--"
 
 
 def best(session: dict) -> float | None:
@@ -147,10 +154,37 @@ def best(session: dict) -> float | None:
     return session["streams"][str(optimal)]["sessions_per_hour"] if optimal else None
 
 
+def spread(session: dict, count) -> tuple[float, float] | None:
+    """The measured sessions/h range at one stream count, else its median twice."""
+    section = session["streams"].get(str(count)) if count else None
+    if not section:
+        return None
+    rate = section["sessions_per_hour"]
+    return tuple(section.get("sessions_per_hour_range") or (rate, rate))
+
+
+def range_text(session: dict, count) -> str:
+    section = session["streams"].get(str(count)) if count else None
+    bounds = section and section.get("sessions_per_hour_range")
+    return f"{number(bounds[0], 2)}-{number(bounds[1], 2)}" if bounds else "--"
+
+
+def measured(row: dict) -> str:
+    """The run date: the row's own, else the one its artifact name starts with."""
+    if row.get("measured"):
+        return row["measured"]
+    found = re.match(r"(\d{4})(\d{2})(\d{2})T", row.get("artifact") or "")
+    return "-".join(found.groups()) if found else "--"
+
+
 def ranked(record: dict) -> bool:
     session, capability = record.get("session"), record.get("capability")
     return bool(session and capability and capability["status"] == "passed"
                 and session["publishable"] and session["optimal_streams"])
+
+
+def scored(capability: dict | None) -> bool:
+    return bool(capability and capability["audit_aptitude"].get("scored"))
 
 
 def score(capability: dict | None) -> str:
@@ -168,8 +202,13 @@ def table(headers: list[str], rows: list[list[str]]) -> list[str]:
     return ["| " + " | ".join(row) + " |" for row in (headers, align, *rows)]
 
 
-NUMERIC = {"Rank", "Context", "Slots", "KV pool", "Best sessions/h", "Out tok/session 1x",
-           "Prefill tok/s 1x", "Report decode 1x"}
+def details(summary: str, lines: list[str]) -> list[str]:
+    """A collapsed table: GitHub renders the markdown inside <details>."""
+    return ["", "<details>", f"<summary>{summary}</summary>", "", *lines, "", "</details>"]
+
+
+NUMERIC = {"#", "Context", "Slots", "KV pool", "Sessions/h", "1x", "Out tok/session",
+           "Prefill tok/s", "Report decode tok/s"}
 
 
 def label(names: dict, key: str) -> str:
@@ -179,89 +218,189 @@ def label(names: dict, key: str) -> str:
     return names[runtime]["label"]
 
 
-def session_cells(names: dict, key: str, record: dict) -> list[str]:
-    session = record["session"]
-    runtime, profile = key.split("/", 1)
-    return [f"`{profile}`", label(names, key), record["engine"], record["tier"],
-            number(session["configured_context"], 0), str(session["active_slots"]),
-            kv_pool(names[runtime], session)]
-
-
-def session_tail(session: dict) -> list[str]:
-    return [complete(session), at_1x(session, "output_tokens_per_session", 0),
-            at_1x(session, "prefill_tokens_per_second", 1),
-            at_1x(session, "report_decode_tokens_per_second", 1), reference(session),
-            publishable(session), f"`{session['artifact']}`"]
+def name(key: str) -> str:
+    return f"`{key.split('/', 1)[1]}`"
 
 
 def notes(keys: list[str], profiles: dict) -> list[str]:
-    lines = [f"- `{key.split('/', 1)[1]}`: {profiles[key]['note']}" for key in keys
-             if profiles[key]["note"]]
+    lines = [f"- {name(key)}: {profiles[key]['note']}" for key in keys if profiles[key]["note"]]
     return ["", *lines] if lines else []
+
+
+def why_not_ranked(record: dict) -> str:
+    session, capability = record.get("session"), record.get("capability")
+    if not capability:
+        return "no Capability Check"
+    if capability["status"] != "passed":
+        return f"Capability Check {compatibility(capability)}"
+    if not session:
+        return "no session"
+    if not session["publishable"]:
+        return "not publishable (" + (", ".join(session["publication_reasons"]) or "provenance") + ")"
+    return "no stream count completed every session"
+
+
+def operating_point(session: dict) -> str:
+    optimal = session["optimal_streams"]
+    return f"{number(best(session), 2)} @{optimal}x" if optimal else "--"
+
+
+def session_details(names: dict, keys: list[str], profiles: dict) -> list[str]:
+    """The collapsed detail tables shared by the audit and interactive tables."""
+    with_session = [key for key in keys if profiles[key].get("session")]
+    if not with_session:
+        return []
+    point = [[name(key), f"`{profiles[key]['session']['model']}`", profiles[key]["engine"],
+              number(profiles[key]["session"]["configured_context"], 0),
+              str(profiles[key]["session"]["active_slots"]),
+              kv_pool(names[key.split("/", 1)[0]], profiles[key]["session"]),
+              complete(profiles[key]["session"])] for key in with_session]
+    rates = [[name(key), at_1x(profiles[key]["session"], "output_tokens_per_session", 0),
+              at_1x(profiles[key]["session"], "prefill_tokens_per_second", 1),
+              at_1x(profiles[key]["session"], "report_decode_tokens_per_second", 1),
+              reference(profiles[key]["session"])] for key in with_session]
+    evidence = [[name(key), f"`{profiles[key]['session']['artifact']}`"] for key in with_session]
+    return (details("Model, operating point and completed sessions", table(
+                ["Profile", "Model", "Engine", "Context", "Slots", "KV pool", "Complete"], point))
+            + details("Rates at one stream", table(
+                ["Profile", "Out tok/session", "Prefill tok/s", "Report decode tok/s",
+                 "pp512 / tg128"], rates))
+            + details("Session JSON per row", table(["Profile", "Session JSON"], evidence)))
 
 
 def audit_table(names: dict, profiles: dict) -> list[str]:
     keys = [key for key, record in profiles.items() if record["role"] == "audit"]
-    order = sorted(keys, key=lambda key: (not ranked(profiles[key]),
-                                          -(best(profiles[key]["session"]) or 0)
-                                          if profiles[key].get("session") else 0, key))
-    rows, rank = [], 0
-    for key in order:
-        record = profiles[key]
-        session = record.get("session")
-        if ranked(record):
-            rank += 1
-        head = [str(rank) if ranked(record) else "--"]
-        if not session:
-            profile = key.split("/", 1)[1]
-            rows.append(head + [f"`{profile}`", label(names, key), record["engine"], record["tier"]]
-                        + ["--"] * 3 + ["no session"] + ["--"] * 6 + [score(record.get("capability"))]
-                        + ["--"] * 2)
-            continue
-        optimal = session["optimal_streams"]
-        top = f"{number(best(session), 2)} @{optimal}x" if optimal else "--"
-        rows.append(head + session_cells(names, key, record)
-                    + [top, streams_text(session["streams"], "sessions_per_hour", 2, str(optimal))]
-                    + session_tail(session)[:5] + [score(record.get("capability"))]
-                    + session_tail(session)[5:])
-    headers = ["Rank", "Profile", "Runtime", "Engine", "Tier", "Context", "Slots", "KV pool",
-               "Best sessions/h", "Other stream counts", "Complete", "Out tok/session 1x",
-               "Prefill tok/s 1x", "Report decode 1x", "pp512 / tg128",
-               "OWASP vuln score [95% CI]", "Publishable", "Session JSON"]
-    return table(headers, rows) + notes(order, profiles)
+    order = sorted((key for key in keys if ranked(profiles[key])),
+                   key=lambda key: (-best(profiles[key]["session"]), key))
+    rows, rank, previous = [], 0, None
+    for index, key in enumerate(order, 1):
+        session, capability = profiles[key]["session"], profiles[key].get("capability")
+        bounds = spread(session, session["optimal_streams"])
+        # A row whose measured range reaches the one above it ties with it.
+        tie = previous is not None and bounds[1] >= previous[0]
+        rank = rank if tie else index
+        previous = bounds
+        rows.append([f"={rank}" if tie else str(rank), name(key), label(names, key),
+                     profiles[key]["tier"], operating_point(session),
+                     range_text(session, session["optimal_streams"]),
+                     at_1x(session, "sessions_per_hour", 2), score(capability), measured(session)])
+    lines = table(["#", "Profile", "Runtime", "Tier", "Sessions/h", "Range", "1x",
+                   "Vuln score [95% CI]", "Measured"], rows)
+    rest = sorted(key for key in keys if not ranked(profiles[key]))
+    if rest:
+        lines += ["", "Not ranked:", ""] + table(
+            ["Profile", "Runtime", "Sessions/h", "Why"],
+            [[name(key), label(names, key),
+              operating_point(profiles[key]["session"]) if profiles[key].get("session") else "--",
+              why_not_ranked(profiles[key])] for key in rest])
+    return lines + session_details(names, order + rest, profiles) + notes(order + rest, profiles)
 
 
 def interactive_table(names: dict, profiles: dict) -> list[str]:
     keys = sorted(key for key, record in profiles.items()
                   if record["role"] == "interactive" and record.get("session"))
-    rows = [session_cells(names, key, profiles[key])
-            + [streams_text(profiles[key]["session"]["streams"], "sessions_per_hour", 2)]
-            + session_tail(profiles[key]["session"]) for key in keys]
-    headers = ["Profile", "Runtime", "Engine", "Tier", "Context", "Slots", "KV pool",
-               "Sessions/h by streams", "Complete", "Out tok/session 1x", "Prefill tok/s 1x",
-               "Report decode 1x", "pp512 / tg128", "Publishable", "Session JSON"]
-    return table(headers, rows) + notes(keys, profiles)
+    rows = [[name(key), label(names, key), profiles[key]["tier"],
+             streams_text(profiles[key]["session"]["streams"], "sessions_per_hour", 2),
+             measured(profiles[key]["session"])] for key in keys]
+    return (table(["Profile", "Runtime", "Tier", "Sessions/h by streams", "Measured"], rows)
+            + session_details(names, keys, profiles) + notes(keys, profiles))
+
+
+def picks(names: dict, profiles: dict) -> list[str]:
+    """The rule-made picks for three ways of using the hardware.
+
+    Each takes the ranked rows only; a rate pick names the rows whose
+    measured range reaches the winner's, a score pick the rows tied on it.
+    """
+    keys = [key for key, record in profiles.items() if record["role"] == "audit" and ranked(record)]
+    if not keys:
+        return ["No ranked profile yet."]
+
+    def who(key: str) -> str:
+        return f"{name(key)} ({label(names, key)})"
+
+    def rate_pick(count_of) -> tuple[str, list[str]]:
+        candidates = [key for key in keys if spread(profiles[key]["session"], count_of(key))]
+        top = max(candidates, key=lambda key: (
+            profiles[key]["session"]["streams"][str(count_of(key))]["sessions_per_hour"], key))
+        low = spread(profiles[top]["session"], count_of(top))[0]
+        near = sorted(key for key in candidates if key != top
+                      and spread(profiles[key]["session"], count_of(key))[1] >= low)
+        return top, near
+
+    def also(near: list[str]) -> str:
+        return f"; within its measured range: {', '.join(who(key) for key in near)}" if near else ""
+
+    def optimal(key: str) -> int:
+        return profiles[key]["session"]["optimal_streams"]
+
+    def value(key: str) -> float:
+        return profiles[key]["capability"]["audit_aptitude"]["vuln_score"]
+
+    def one(key: str) -> float:
+        return profiles[key]["session"]["streams"].get("1", {}).get("sessions_per_hour") or 0
+
+    def rate_at_1x(key: str) -> str:
+        return f"{at_1x(profiles[key]['session'], 'sessions_per_hour', 2)} sessions/h at one stream"
+
+    items = []
+    top, near = rate_pick(optimal)
+    items.append(f"**Many agents in parallel:** {who(top)}, {number(best(profiles[top]['session']), 2)}"
+                 f" sessions/h at {optimal(top)} streams{also(near)}.")
+    top, near = rate_pick(lambda key: 1)
+    items.append(f"**One agent at a time, fastest:** {who(top)}, {rate_at_1x(top)}{also(near)}.")
+    graded = [key for key in keys if scored(profiles[key].get("capability"))]
+    if graded:
+        top = max(graded, key=lambda key: (value(key), one(key), key))
+        tied = sorted(key for key in graded if key != top and value(key) == value(top))
+        items.append(f"**One agent at a time, best audit score:** {who(top)}, "
+                     f"{score(profiles[top]['capability'])}, {rate_at_1x(top)}"
+                     + (f"; same score: {', '.join(who(key) for key in tied)}" if tied else "")
+                     + ".")
+    return [textwrap.fill(item, 79, initial_indent="- ", subsequent_indent="  ",
+                          break_on_hyphens=False) for item in items]
+
+
+def compatibility(capability: dict) -> str:
+    why = ", ".join(capability["failed_checks"] or []) or ("halted" if capability["halted"] else "")
+    return f"{capability['status']} ({why})" if why else capability["status"]
+
+
+FEATURES = (("thinking_disabled", "thinking off"), ("tool_call", "tool call"),
+            ("streaming_tool_call", "streaming tool call"), ("tool_round_trip", "tool loop"),
+            ("structured_json", "JSON"))
+
+
+def exceptions(capability: dict) -> str:
+    """Every capability fact that is not the plain pass, or "none"."""
+    features = capability["features"] or {}
+    found = [f"{text} {features[key]}" for key, text in FEATURES
+             if features.get(key, "supported") != "supported"]
+    for check in ("identity_check", "reasoning"):
+        if capability[check] != "passed":
+            found.append(f"{check.replace('_', ' ')} {capability[check]}")
+    if capability["unaided_document"] not in (None, "valid"):
+        found.append(f"unaided document {capability['unaided_document']}")
+    schema = features.get("json_schema", "--")
+    if schema != "supported":
+        found.append(f"schema {capability['schema_enforcement']} ({schema})")
+    return "; ".join(found) or "none"
 
 
 def capability_table(names: dict, profiles: dict) -> list[str]:
     def aptitude(record: dict) -> str:
         capability = record["capability"]
-        details = capability["audit_aptitude"]
-        sound = (f"sound {details['sound_samples']} of {details['judged_samples']}"
-                 if details.get("scored") else "")
+        details_ = capability["audit_aptitude"]
+        sound = (f"sound {details_['sound_samples']} of {details_['judged_samples']}"
+                 if details_.get("scored") else "")
         # A ranked or listed audit row shows its score in the audit table.
-        shown = score(capability) if record["role"] != "audit" or not details.get("scored") else ""
-        return "; ".join(part for part in (shown, sound) if part)
-
-    def compatibility(capability: dict) -> str:
-        why = ", ".join(capability["failed_checks"] or []) or ("halted" if capability["halted"] else "")
-        return f"{capability['status']} ({why})" if why else capability["status"]
+        shown = score(capability) if record["role"] != "audit" or not details_.get("scored") else ""
+        return "; ".join(part for part in (shown, sound) if part) or "--"
 
     def clean(capability: dict) -> str:
         if capability["clean_rate"] is None:
             return "--"
-        text = (f"{capability['clean_samples']} of {capability['samples']} "
-                f"({capability['clean_rate']:.0%})")
+        text = f"{capability['clean_samples']} of {capability['samples']}"
         if capability["fitness_samples"]:
             text += f"; fitness {capability['fitness_clean']} of {capability['fitness_samples']}"
         return text
@@ -269,30 +408,22 @@ def capability_table(names: dict, profiles: dict) -> list[str]:
     keys = sorted((key for key, record in profiles.items() if record.get("capability")),
                   key=lambda key: (profiles[key]["role"] != "audit",
                                    not ranked(profiles[key]), key))
-    rows = []
-    for key in keys:
-        record = profiles[key]
-        capability = record["capability"]
-        features = capability["features"] or {}
-        profile = key.split("/", 1)[1]
-        rows.append([
-            label(names, key), f"`{profile}`", "yes" if record["campaign"] else "no",
-            capability["identity_check"], capability["reasoning"],
-            *(features.get(name, "--") for name in ("thinking_disabled", "tool_call",
-                                                    "streaming_tool_call", "tool_round_trip",
-                                                    "structured_json")),
-            capability["unaided_document"] or "--",
-            f"{capability['schema_enforcement']} ({features.get('json_schema', '--')})",
-            clean(capability), compatibility(capability), aptitude(record),
-            f"`{(capability['model_identity'] or '--')[:12]}`", f"`{capability['artifact']}`"])
-    headers = ["Runtime", "Profile", "Campaign", "Identity", "Reasoning", "Thinking off",
-               "Tool call", "Streaming tool call", "Tool loop", "JSON", "Unaided document",
-               "Schema enforced", "Clean samples", "Compatibility", "Audit aptitude",
-               "Model identity", "Artifact"]
-    return table(headers, rows)
+    rows = [[label(names, key), name(key), compatibility(profiles[key]["capability"]),
+             clean(profiles[key]["capability"]), exceptions(profiles[key]["capability"]),
+             aptitude(profiles[key])] for key in keys]
+    evidence = [[name(key), "yes" if profiles[key]["campaign"] else "no",
+                 f"`{(profiles[key]['capability']['model_identity'] or '--')[:12]}`",
+                 measured(profiles[key]["capability"]),
+                 f"`{profiles[key]['capability']['artifact']}`"] for key in keys]
+    return (table(["Runtime", "Profile", "Compatibility", "Clean samples", "Exceptions",
+                   "Audit aptitude"], rows)
+            + details("Campaign, identity and capability JSON per row", table(
+                ["Profile", "Campaign", "Model identity", "Measured", "Capability JSON"],
+                evidence)))
 
 
-TABLES = {"audit": audit_table, "interactive": interactive_table, "capability": capability_table}
+TABLES = {"picks": picks, "audit": audit_table, "interactive": interactive_table,
+          "capability": capability_table}
 
 
 def unset(record: dict) -> list[str]:

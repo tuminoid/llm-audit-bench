@@ -2186,9 +2186,16 @@ def session_row(document: dict) -> dict:
         "configured_context": document["plan"]["configured_context"],
         "active_slots": metadata["active_slots"],
         "kv_pool_tokens": metadata["kv_pool_tokens"],
+        "measured": str(metadata.get("started_at_utc") or "")[:10] or None,
         "streams": {
             count: {
                 "sessions_per_hour": section["sessions_per_hour"]["median"],
+                # The spread of the per-sample rates, where the document
+                # keeps one; a table shows it beside the median.
+                "sessions_per_hour_range": [
+                    section["sessions_per_hour"]["min"],
+                    section["sessions_per_hour"]["max"],
+                ] if "min" in section["sessions_per_hour"] else None,
                 "sessions": section["sessions"],
                 "sessions_incomplete": section["sessions_incomplete"],
                 "output_tokens_per_session": section[
