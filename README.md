@@ -3,10 +3,11 @@
 A test suite for local LLM serving setups under realistic security-audit
 workloads. Two instruments, one target: any OpenAI-compatible endpoint.
 
-- **AuditBench v3** (`audit-bench`) measures serving performance and
+- **AuditBench v4** (`audit-bench`) measures serving performance and
   capacity: a llama-bench-style pp512/tg128 reference, a near-context
-  capacity proof, then scripted agent sessions at the model's own sampling
-  -- sessions/hour, and prefill and decode rates as the context grows --
+  capacity proof, then agent sessions at the size of real audit tasks and
+  the model's own sampling -- completed sessions/hour, and prefill and
+  decode rates as the context grows --
   plus a model-driven conversation profile for usability. Spec:
   [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - **Capability Check v3** (`capability-check`) is the pass/fail
@@ -95,8 +96,8 @@ uv run capability-check --base-url http://127.0.0.1:8000 \
 
 | Profile | What it measures | When to use it |
 | -- | -- | -- |
-| `session` | The llama-bench pp512/tg128 reference, the near-context capacity proof, then scripted agent sessions climbing from 1 stream up the counts the operating point admits while each gains 10%: 32k of evidence, up to 16 tool results bounded by 7/8 of context, the model's natural turns, and a final report | The canonical serving result for a tuned operating point |
-| `conversation` | A model-driven audit tool loop over the same evidence, ending in a verdict, with measured prefix-cache reuse | Model usability: does the model follow the tool-loop protocol at all; run it before committing a model to real audits |
+| `session` | The llama-bench pp512/tg128 reference, the near-context capacity proof, then agent sessions climbing from 1 stream up the counts the operating point admits while each gains 10% and completes 3/4 of its sessions: a 52k opening, 10 evidence files, the model's own turns resent, and a final report | The canonical serving result for a tuned operating point |
+| `conversation` | A model-driven audit tool loop over its own evidence chain, ending in a verdict, with measured prefix-cache reuse | Model usability: does the model follow the tool-loop protocol at all; run it before committing a model to real audits |
 
 Both profiles need tool calling. Sessions/hour says whether the server
 performs; conversations/hour and compliance say whether the model plays
@@ -158,10 +159,10 @@ unchanged;
 A benchmark result is `canonical` when the workload used the fixed protocol
 settings, and separately `publishable` when it also carries full managed-run
 provenance (clean commit, file hashes, verified launch profile and model
-identity) and, for a measured run, complete sessions or a compliant
-conversation. Standalone CLI runs against an unmanaged endpoint are honest but
-never publishable; `publication_reasons` says exactly why. Details in
-[docs/PROTOCOL.md](docs/PROTOCOL.md).
+identity) and, for a measured run, a stream count that completed 3/4 of
+its sessions or a compliant conversation. Standalone CLI runs against an
+unmanaged endpoint are honest but never publishable; `publication_reasons`
+says exactly why. Details in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Contributing
 
