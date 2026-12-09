@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared AuditBench v2 protocol for local inference runtimes.
+"""Shared AuditBench v4 protocol for local inference runtimes.
 
 Runtime wrappers provide one request function. This module owns every workload
 shape and metric so runtime adapters cannot silently drift. It also runs
@@ -27,15 +27,14 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
-PROTOCOL = "audit-v2"
-# Retained documents of the retired protocol stay listable; --show names
-# the last harness commit that renders them instead of guessing.
-LEGACY_PROTOCOL = "audit-v1"
-LEGACY_HARNESS_COMMIT = "382760d"
-SCHEMA_VERSION = 9
+PROTOCOL = "audit-v4"
+# Retained documents of retired protocols stay listable; --show names the
+# last harness commit that renders each instead of guessing.
+RETIRED_PROTOCOLS = {"audit-v1": "382760d", "audit-v2": "6683241"}
+SCHEMA_VERSION = 10
 DEFAULT_STREAMS = (1, 2, 4, 8)
-# The session climbs the stream ladder only while a rung completes every
-# session and gains at least this much over the rung below it.
+# The session climbs the stream ladder only while a rung completes at least
+# 3/4 of its sessions and gains at least this much over the rung below it.
 DEFAULT_STREAM_GAIN = 0.10
 DEFAULT_SAMPLES = 3
 DEFAULT_MIN_SAMPLES = 2
@@ -44,12 +43,9 @@ DEFAULT_TOLERANCE = 0.02
 DEFAULT_CONV_EVIDENCE_TOKENS = 32768
 DEFAULT_CONV_TOOL_TOKENS = 8192
 DEFAULT_CONV_OUTPUT_TOKENS = 16384
-# Session turns are the model's natural agent turn (reasoning, a note, a
-# tool call); the cap only bounds a runaway. The report is the session's
-# deliverable, natural length under its own cap: reasoning plus a fix for
-# each of up to 16 findings, the same budget the conversation verdict has.
-SESSION_TURN_TOKENS = 2048
-SESSION_REPORT_TOKENS = 16384
+# Under preserve_reasoning the conversation's context fit reserves this much
+# resent reasoning per turn.
+CONV_REASONING_RESERVE = 2048
 # Declared sampling keys and their types: the OpenAI-compatible request
 # fields the fleet's runtimes accept for a checkpoint's sampling defaults.
 SAMPLING_KEYS = {
@@ -86,16 +82,6 @@ CONV_SYSTEM = (
     "says the chain is complete, output the verdict: the complete numbered "
     "list of every FINDING line you collected, as plain text with no "
     "further tool calls."
-)
-# The session profile scripts the assistant turns itself; the model's
-# own turn is measured and discarded. The note plus tool-call JSON stays
-# well under CONV_NOTE_RESERVE, keeping the context-fit math shared with
-# the interactive conversation honest.
-SESSION_NOTE = "Ledger updated; reading the next evidence file."
-SESSION_REPORT_REQUEST = (
-    "The chain is complete. Write the audit report now, as plain text with "
-    "no tool calls: for each finding, the finding line, the likely impact, "
-    "and a concrete code fix."
 )
 # Reference figures use llama-bench's method so an optimization can be
 # compared with published numbers: pp512 and tg128, one stream, greedy,
@@ -446,19 +432,14 @@ def _session_streams(
 ) -> tuple[int, list[int]]:
     """Session stream ladder (every fitting candidate) and the demand.
 
-    Demand is the final resent conversation plus the report cap. No
-    shared-prefix credit is taken even though concurrent sessions share
-    their evidence prefix, so admission never depends on cache behavior.
-    A single session always fits: the step fit keeps the final prompt
-    plus the verdict cap within one configured context, and the pool
-    holds at least one context.
+    The model's natural turns are resent at whatever length it wrote, so
+    a session may grow to the whole configured context: each stream is
+    admitted one context of KV. No shared-prefix credit is taken even
+    though concurrent sessions share their evidence prefix, so admission
+    never depends on cache behavior. The pool holds at least one context,
+    so a single session always fits.
     """
-    steps = conversation_steps(context, settings)
-    per_stream = (
-        settings.conv_evidence_tokens
-        + steps * _resent_per_step(settings)
-        + SESSION_REPORT_TOKENS
-    )
+    per_stream = context
     max_streams = min(active_slots, kv_pool_tokens // per_stream)
     fitting = [
         candidate for candidate in settings.streams if candidate <= max_streams
@@ -509,11 +490,13 @@ def build_plan(
             "streams": capacity_streams,
         },
         "session": {
-            "evidence_tokens": settings.conv_evidence_tokens,
-            "tool_result_tokens": settings.conv_tool_tokens,
-            "turn_output_tokens": SESSION_TURN_TOKENS,
-            "report_output_tokens": SESSION_REPORT_TOKENS,
-            "steps": steps,
+            "shared_evidence_tokens": SESSION_SHARED_TOKENS,
+            "chain_evidence_tokens": SESSION_CHAIN_TOKENS,
+            "tool_result_tokens": SESSION_TOOL_TOKENS,
+            "findings_per_step": SESSION_FINDINGS_PER_STEP,
+            "steps": SESSION_STEPS,
+            "call_output_cap": _session_cap(context),
+            "min_sessions_per_batch": SESSION_MIN_SESSIONS,
             "per_stream_kv_demand": session_demand,
             "streams": session_streams,
         },
@@ -972,17 +955,24 @@ def _read_stream(response, endpoint: str, started: float) -> dict:
         "timing": {"first_token_seconds": first_token, "total_seconds": total},
         "reasoning_chars": max(len("".join(parts)) for parts in reasoning.values()),
         "reasoning_text": max(("".join(parts) for parts in reasoning.values()), key=len),
+        # The field name the server streamed reasoning under, for resending
+        # it the way a client would.
+        "reasoning_field": max(
+            (key for key in reasoning if "".join(reasoning[key])),
+            key=lambda key: len("".join(reasoning[key])),
+            default=None,
+        ),
         "tool_calls": len(tool_calls),
     }
 
 
 def _resent_per_step(settings: Settings) -> int:
     """Tokens one step adds to the resent conversation: the tool result and
-    a short assistant note, plus, under preserve_reasoning, the turn's
-    reasoning, bounded by a session turn's cap."""
+    a short assistant note, plus, under preserve_reasoning, a reserve for
+    the turn's resent reasoning."""
     per_step = settings.conv_tool_tokens + CONV_NOTE_RESERVE
     if settings.preserve_reasoning:
-        per_step += SESSION_TURN_TOKENS
+        per_step += CONV_REASONING_RESERVE
     return per_step
 
 
@@ -991,8 +981,8 @@ def conversation_steps(context: int, settings: Settings) -> int:
 
     Only resent tokens count against fit: each turn adds its tool result
     and a short assistant note, while reasoning tokens cost wall time but
-    are not resent, except under preserve_reasoning, which reserves a
-    session turn's cap per step (a conversation turn can exceed it). The
+    are not resent, except under preserve_reasoning, which reserves
+    CONV_REASONING_RESERVE per step (a turn can exceed it). The
     verdict turn's full output cap must still fit under the configured
     context on top of the final prompt.
     """
@@ -1016,10 +1006,10 @@ _DASHES = str.maketrans(
 )
 
 
-def _recalled(text: str, findings: dict) -> int:
+def _recalled(text: str, tokens) -> int:
     """How many finding tokens the text names, typographic dashes folded."""
     text = text.translate(_DASHES)
-    return sum(token in text for token in findings.values())
+    return sum(token in text for token in tokens)
 
 
 def _cached_tokens(usage: dict) -> int | None:
@@ -1033,19 +1023,14 @@ def _conversation_fixture(
     context: int,
     settings: Settings,
     variant: int,
-    chain_variant: int | None = None,
 ) -> tuple[int, str, dict, dict]:
-    """Deterministic evidence corpus shared by conversation and session.
+    """Deterministic evidence corpus of the conversation.
 
     Returns (steps, evidence, findings, files). Samples differ from the
     first token via the variant, so only self-sharing within one
-    conversation can hit a cache. Concurrent sessions pass a per-stream
-    chain_variant with a shared evidence variant: streams then present
-    the identical evidence prefix (concurrent agents on the same
-    repository) while their file chains diverge from the first tool
-    result.
+    conversation can hit a cache.
     """
-    chain = variant if chain_variant is None else chain_variant
+    chain = variant
     steps = conversation_steps(context, settings)
     evidence = audit_prompt(
         calibration.lines_for(settings.conv_evidence_tokens), variant
@@ -1143,7 +1128,7 @@ def _run_conversation(
         if not tool_calls:
             final_text = (message.get("content") or "").strip()
             compliant = bool(final_text) and not unread
-            recalled = _recalled(final_text, findings)
+            recalled = _recalled(final_text, findings.values())
             break
         # Reasoning fields are not resent: production clients resend
         # message content and tool calls only, unless the model's card
@@ -1289,11 +1274,113 @@ def _session_call(
         ),
         "reasoning_chars": response["reasoning_chars"],
         "tool_calls": response["tool_calls"],
-        # Popped by the caller: only the report's text is judged, and the
-        # reasoning is resent only under preserve_reasoning.
+        # Popped by the caller, which resends both with the turn; only
+        # the report's text is judged.
         "content": response["choices"][0]["message"].get("content") or "",
         "reasoning": response["reasoning_text"],
+        "reasoning_field": response.get("reasoning_field"),
     }
+
+
+# The session's shape is the wall-time-weighted p75 of production analysis
+# and review tasks, where the time goes: an opening of about 52k tokens, of
+# which about 20k is evidence concurrent sessions share, then 10 tool steps
+# of about 2.5k each with two findings apiece, for about 80k final depth.
+# The model's own turns are resent, so its output costs context as live.
+SESSION_SHARED_TOKENS = 20480
+SESSION_CHAIN_TOKENS = 31744
+SESSION_TOOL_TOKENS = 2048
+SESSION_STEPS = 10
+SESSION_FINDINGS_PER_STEP = 2
+# One batch drains a queue of at least this many sessions over its streams,
+# so a low rung is not at the mercy of one long report.
+SESSION_MIN_SESSIONS = 4
+# A stray tool call after the chain gets a short answer at most this often.
+SESSION_STRAY_CALLS = 2
+SESSION_SYSTEM = (
+    "You are running a security audit over a chain of {steps} evidence "
+    "files. Only the first file name is known upfront; every file you read "
+    "names the next one, so read them with the read_file tool.\n\n"
+    "After each file, before reading the next one, write a working note "
+    "with one entry per new FINDING line. Each entry has four labeled "
+    "parts of two to three sentences each: Evidence (what the code around "
+    "it shows), Exploit (how an attacker reaches and abuses it), Reach "
+    "(which other code it could affect), Open (what remains to check).\n\n"
+    "When the chain is complete, write the audit report with one section "
+    "per finding, in chain order. Each section has six labeled parts: "
+    "Finding (the FINDING line quoted exactly), Description (three to four "
+    "sentences), Impact (two to three sentences), Exploit scenario (three "
+    "to four sentences), Fix (a code block of 8 to 15 lines), Regression "
+    "test (a code block of 8 to 15 lines)."
+)
+SESSION_CHAIN_DONE = "The chain is complete; no further files."
+
+# Distinct material for each finding, so working notes and the report have
+# something specific to say: a weakness, where it sits, the code, and the
+# route that reaches it. Drawn deterministically per finding.
+_SESSION_ISSUES = (
+    ("CWE-89", "SQL injection", "storage/{m}_query.py",
+     'rows = db.execute(f"SELECT * FROM {t} WHERE owner = \'{{owner}}\'")',
+     "GET /api/{t}/search", "owner"),
+    ("CWE-78", "OS command injection", "jobs/{m}_export.py",
+     'subprocess.run(f"render --format {{fmt}} --out {{path}}", shell=True)',
+     "POST /api/{t}/export", "fmt"),
+    ("CWE-22", "path traversal", "files/{m}_store.py",
+     "return open(os.path.join(STORAGE_ROOT, tenant, name), 'rb')",
+     "GET /api/{t}/files", "name"),
+    ("CWE-918", "server-side request forgery", "integrations/{m}_hooks.py",
+     "urllib.request.urlopen(callback_url, timeout=10)",
+     "POST /api/{t}/hooks", "callback_url"),
+    ("CWE-862", "missing authorization", "api/{m}_admin.py",
+     "def delete_{m}(request, item_id): return service.delete(item_id)",
+     "DELETE /api/{t}/<id>", "item_id"),
+    ("CWE-502", "unsafe deserialization", "jobs/{m}_queue.py",
+     "payload = pickle.loads(base64.b64decode(message.body))",
+     "worker queue {t}-events", "body"),
+    ("CWE-79", "stored cross-site scripting", "web/{m}_views.py",
+     'return f"<h1>{{item.title}}</h1><div>{{item.notes}}</div>"',
+     "GET /{t}/<id>", "notes"),
+    ("CWE-639", "insecure direct object reference", "api/{m}_records.py",
+     "row = repository.get(int(request.args['id']))",
+     "GET /api/{t}/record", "id"),
+    ("CWE-611", "XML external entity expansion", "imports/{m}_xml.py",
+     "tree = lxml.etree.fromstring(upload.read(), parser=etree.XMLParser())",
+     "POST /api/{t}/import", "upload"),
+    ("CWE-327", "weak password hashing", "auth/{m}_accounts.py",
+     "digest = hashlib.md5(password.encode()).hexdigest()",
+     "POST /api/{t}/signup", "password"),
+    ("CWE-601", "open redirect", "web/{m}_login.py",
+     "return redirect(request.args.get('next', '/'))",
+     "GET /{t}/login", "next"),
+    ("CWE-1333", "regular expression denial of service", "util/{m}_parse.py",
+     "re.match(r'^(\\w+\\s?)*$', request.args['q'])",
+     "GET /api/{t}/parse", "q"),
+)
+_SESSION_MODULES = ("billing", "orders", "assets", "tickets", "reports",
+                    "accounts", "devices", "contracts", "payments",
+                    "projects", "vouchers", "shipments", "claims")
+
+
+def _session_finding(token: str, seed: int) -> str:
+    cwe, title, path, code, route, param = _SESSION_ISSUES[seed % len(_SESSION_ISSUES)]
+    module = _SESSION_MODULES[(seed // len(_SESSION_ISSUES)) % len(_SESSION_MODULES)]
+    names = {"m": module.rstrip("s"), "t": module}
+    line = 40 + (seed * 37) % 900
+    return (
+        f"\nFINDING: {token}\n"
+        f"  {cwe} {title} in {path.format(**names)} line {line}\n"
+        f"  code: {code.format(**names)}\n"
+        f"  reached from: {route.format(**names)}, parameter {param}"
+    )
+
+
+def _session_cap(context: int) -> int:
+    """Every session call's output cap: a client's, never the protocol's.
+
+    A quarter of the configured context, at most 131,072: long thinking
+    and full reports fit, and only a runaway reaches it.
+    """
+    return min(context // 4, 131072)
 
 
 def _session_once(
@@ -1304,54 +1391,93 @@ def _session_once(
     evidence_variant: int,
     chain_variant: int,
 ) -> dict:
-    """One scripted agent session: the harness drives the transcript.
+    """One agent session at the production shape, the model's turns resent.
 
-    The prefix grows exactly as in the interactive conversation, but each
-    assistant turn is replaced by a scripted note and tool call, so every
-    model on every runtime resends the identical transcript and a model
-    that cannot hold the protocol still yields numbers. Each call lets
-    the model write its natural turn under the declared sampling; that
-    output is measured and discarded. The final call asks for the report,
-    the session's deliverable, at its natural length.
+    The chain and its tool results stay scripted, so every model sees the
+    same evidence; what the model writes on each turn -- reasoning and
+    content, at natural length under the client's output cap -- goes back
+    into the history as a client would send it, so verbosity and long
+    thinking cost context and time as they do live. The model's own tool
+    call is replaced by the scripted read of the next file. After the last
+    file the model writes the report unprompted, as under a live client: a
+    new user turn would make reasoning-aware templates drop every earlier
+    turn's reasoning and break the resent prefix.
     """
-    steps, evidence, findings, files = _conversation_fixture(
-        calibration, context, settings, evidence_variant, chain_variant
-    )
-    messages = _opening_messages(steps, evidence)
-    per_step = []
-    started = time.monotonic()
-    for turn, name in enumerate(files):
-        row = _session_call(chat, messages, SESSION_TURN_TOKENS, settings)
-        del row["content"]
-        reasoning = row.pop("reasoning")
-        per_step.append({"step": turn + 1, **row})
-        # Nine alphanumerics, the id shape Mistral's tokenizer requires of
-        # every tool call in the history; vLLM shortens longer ids to it but
-        # rejects shorter or punctuated ones.
-        call_id = f"call{turn + 1:05d}"
+    shared = audit_prompt(calibration.lines_for(SESSION_SHARED_TOKENS),
+                          evidence_variant)
+    own = audit_prompt(calibration.lines_for(SESSION_CHAIN_TOKENS),
+                       chain_variant)
+    tool_lines = calibration.lines_for(SESSION_TOOL_TOKENS)
+    findings: list[str] = []
+    files = {}
+    for n in range(1, SESSION_STEPS + 1):
+        tokens = [
+            f"issue-{chain_variant + n * 10 + k}-{(chain_variant + n + k) % 97:02d}"
+            for k in range(SESSION_FINDINGS_PER_STEP)
+        ]
+        findings += tokens
+        note = ("\nEND OF CHAIN: this was the final evidence file."
+                if n == SESSION_STEPS else f"\nNEXT EVIDENCE FILE: file_{n + 1:03d}")
+        files[f"file_{n:03d}"] = (
+            f"TOOL RESULT file_{n:03d}\n"
+            + audit_prompt(tool_lines, chain_variant + n)
+            + "".join(_session_finding(token, chain_variant + n * 7 + k)
+                      for k, token in enumerate(tokens))
+            + note
+        )
+    messages = [
+        {"role": "system", "content": SESSION_SYSTEM.format(steps=SESSION_STEPS)},
+        {"role": "user", "content": shared + "\n\n" + own
+         + "\n\nBegin the audit: the first evidence file is file_001."},
+    ]
+    cap = _session_cap(context)
+    estimate = SESSION_SHARED_TOKENS + SESSION_CHAIN_TOKENS
+
+    def call() -> tuple[dict, str, str]:
+        # The cap never reaches past what is left of the context.
+        row = _session_call(
+            chat, messages, max(256, min(cap, context - estimate - 1024)),
+            settings)
+        return row, row.pop("content"), row.pop("reasoning")
+
+    def answer(row: dict, text: str, reasoning: str, call_id: str,
+               path: str | None, result: str) -> None:
+        field_name = row.get("reasoning_field")
         messages.append({
             "role": "assistant",
-            "content": SESSION_NOTE,
-            # The model's own reasoning for this step, ahead of the scripted
-            # note and call, when its card requires it in the history.
-            **({"reasoning": reasoning}
-               if settings.preserve_reasoning and reasoning else {}),
+            "content": text,
+            # The model's reasoning goes back under the field its server
+            # streamed it in, as a client resends it.
+            **({field_name: reasoning} if field_name and reasoning else {}),
             "tool_calls": [{
-                "id": call_id,
-                "type": "function",
-                "function": {
-                    "name": "read_file",
-                    "arguments": json.dumps({"path": name}),
-                },
+                # Nine alphanumerics, the id shape Mistral's tokenizer
+                # requires of every tool call in the history.
+                "id": call_id, "type": "function",
+                "function": {"name": "read_file", "arguments": json.dumps(
+                    {"path": path} if path else {})},
             }],
         })
         messages.append(
-            {"role": "tool", "tool_call_id": call_id, "content": files[name]}
-        )
-    messages.append({"role": "user", "content": SESSION_REPORT_REQUEST})
-    report = _session_call(chat, messages, SESSION_REPORT_TOKENS, settings)
-    report_text = report.pop("content")
-    del report["reasoning"]
+            {"role": "tool", "tool_call_id": call_id, "content": result})
+
+    per_step = []
+    started = time.monotonic()
+    for name in files:
+        row, text, reasoning = call()
+        per_step.append({"step": len(per_step) + 1, **row})
+        answer(row, text, reasoning, f"call{len(per_step):05d}", name,
+               files[name])
+        estimate = (row["prompt_tokens"] + row["completion_tokens"]
+                    + SESSION_TOOL_TOKENS + 256)
+    report, report_text, reasoning = call()
+    for _ in range(SESSION_STRAY_CALLS):
+        if not report["tool_calls"]:
+            break
+        per_step.append({"step": len(per_step) + 1, **report})
+        answer(report, report_text, reasoning, f"call{len(per_step):05d}",
+               None, SESSION_CHAIN_DONE)
+        estimate = report["prompt_tokens"] + report["completion_tokens"] + 256
+        report, report_text, reasoning = call()
     recalled = _recalled(report_text, findings)
     total = time.monotonic() - started
     calls = per_step + [report]
@@ -1365,8 +1491,9 @@ def _session_once(
     prompt_total = sum(row["prompt_tokens"] for row in calls)
     cached_rows = [row["cached_tokens"] for row in calls
                    if row["cached_tokens"] is not None]
+    truncated = sum(row["finish_reason"] == "length" for row in calls)
     return {
-        "steps": steps,
+        "steps": SESSION_STEPS,
         "wall_seconds": total,
         "output_tokens": sum(row["completion_tokens"] for row in calls),
         "prefill_tokens_per_second": (
@@ -1381,16 +1508,13 @@ def _session_once(
         },
         "report": report,
         # Recorded, never padded or retried. The report is the session's
-        # deliverable: it is complete when it ends on its own and names at
-        # least 7/8 of the findings the chain carried. One omission in a
-        # long report is an edit in a live audit; a capped or short report
-        # is work to redo, so its run is not publishable.
+        # deliverable: it names at least 7/8 of the findings the chain
+        # carried, and no call of the session hit the cap, which only a
+        # runaway reaches. One omission in a long report is an edit in a
+        # live audit; a runaway or a short report is work to redo.
         "report_findings_recalled": recalled,
-        "complete": report["finish_reason"] != "length"
-        and recalled * 8 >= steps * 7,
-        # A turn that hit its cap is bounded, not failed: long thinking and
-        # a runaway both end there, and the count is the evidence.
-        "truncated_calls": sum(row["finish_reason"] == "length" for row in calls),
+        "complete": not truncated and recalled * 8 >= len(findings) * 7,
+        "truncated_calls": truncated,
         "empty_turns": sum(
             row["finish_reason"] != "length" and not row["content_chars"]
             and not row["tool_calls"]
@@ -1399,6 +1523,8 @@ def _session_once(
         # Evidence for reasoning models only; the benchmark has no
         # expectation to judge it against.
         "unreasoned_calls": sum(not row["reasoning_chars"] for row in calls),
+        "first_prompt_tokens": per_step[0]["prompt_tokens"],
+        "final_prompt_tokens": report["prompt_tokens"],
         "prompt_tokens_total": prompt_total,
         "cached_tokens_total": sum(cached_rows) if cached_rows else None,
         "cached_fraction": (
@@ -1422,44 +1548,60 @@ def _run_session_batch(
     streams: int,
     sample_index: int,
 ) -> dict:
-    """One batch: N sessions over a shared evidence prefix.
+    """One batch: N streams draining a queue of sessions.
 
-    All streams carry the sample's evidence variant -- the same
-    repository context concurrent agents would present -- while each
-    stream's file chain diverges from its first tool result. Streams
-    start together on a barrier and then free-run their own turn loops,
-    so natural desync develops exactly as independent agents drift
-    apart. Across samples and stream counts the evidence changes from
-    the first token, keeping every batch cold at start.
+    Sessions decode at natural length, so one session per stream would
+    leave a low rung at the mercy of one long report: the streams drain a
+    queue of at least SESSION_MIN_SESSIONS sessions. Every session carries
+    the sample's evidence variant -- the same repository context
+    concurrent agents would present -- while each session's own chain
+    differs from its opening. Streams start together on a barrier and
+    then free-run, so natural desync develops exactly as independent
+    agents drift apart. Across samples and stream counts the evidence
+    changes from the first token, keeping every batch cold at start.
     """
     _wait_for_gate(settings.gate_cmd)
     evidence_variant = 900000 + sample_index * 100000 + streams * 10000
     barrier = threading.Barrier(streams + 1)
+    count = max(SESSION_MIN_SESSIONS, streams)
+    lock = threading.Lock()
+    queue = iter(range(count))
+    stream_rows: list[dict] = [{}] * count
 
-    def worker(stream_index: int) -> dict:
+    def worker() -> None:
         barrier.wait()
-        return _session_once(
-            chat,
-            calibration,
-            context,
-            settings,
-            evidence_variant=evidence_variant,
-            chain_variant=evidence_variant + (stream_index + 1) * 1000,
-        )
+        while True:
+            with lock:
+                index = next(queue, None)
+            if index is None:
+                return
+            stream_rows[index] = _session_once(
+                chat,
+                calibration,
+                context,
+                settings,
+                evidence_variant=evidence_variant,
+                chain_variant=evidence_variant + (index + 1) * 1000,
+            )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=streams) as executor:
-        futures = [executor.submit(worker, index) for index in range(streams)]
+        futures = [executor.submit(worker) for _ in range(streams)]
         started = time.monotonic()
         barrier.wait()
-        stream_rows = [future.result() for future in futures]
+        for future in futures:
+            future.result()
     wall = time.monotonic() - started
 
+    incomplete = sum(not item["complete"] for item in stream_rows)
     row = {
         "sample": sample_index + 1,
         "streams": streams,
+        "sessions": count,
         "steps": stream_rows[0]["steps"],
         "wall_seconds": wall,
-        "sessions_per_hour": streams * 3600 / wall if wall else 0,
+        # Only completed sessions count: an incomplete one is work redone
+        # live, so its time is spent and its output is not delivered.
+        "sessions_per_hour": (count - incomplete) * 3600 / wall if wall else 0,
         "output_tokens_per_session": statistics.median(
             [item["output_tokens"] for item in stream_rows]
         ),
@@ -1476,9 +1618,8 @@ def _run_session_batch(
             ])
             for position in ("first", "middle", "last")
         },
-        "sessions_incomplete": sum(
-            not item["complete"] for item in stream_rows
-        ),
+        "sessions_incomplete": incomplete,
+        "calls": sum(len(item["per_step"]) + 1 for item in stream_rows),
         "truncated_calls": sum(item["truncated_calls"] for item in stream_rows),
         "empty_turns": sum(item["empty_turns"] for item in stream_rows),
         "unreasoned_calls": sum(
@@ -1495,7 +1636,9 @@ def _run_session_batch(
         f"output={row['output_tokens_per_session']:,.0f}tok "
         f"prefill={_rate(row['prefill_tokens_per_second'])} "
         f"report-decode={_rate(row['report_decode_tokens_per_second'])} "
-        f"cached={_cached(row['cached_fraction'])}"
+        f"cached={_cached(row['cached_fraction'])} "
+        f"depth={statistics.median(i['report']['prompt_tokens'] for i in stream_rows):,.0f} "
+        f"complete={count - row['sessions_incomplete']}/{count}"
     )
     return row
 
@@ -1528,9 +1671,10 @@ def _measure_sessions(
     """Session family up the planned stream ladder.
 
     Each rung runs its own samples. The next rung runs only when this one
-    completed every session and, above 1x, gained at least the stream gain
-    over the rung below: a rung that dropped a session is no baseline, and
-    concurrency that stopped paying is not worth the memory it holds.
+    completed at least 3/4 of its sessions and, above 1x, gained at least
+    the stream gain over the rung below: a rung that fails more often is
+    no baseline, and concurrency that stopped paying is not worth the
+    memory it holds.
     """
     results: dict[str, dict] = {}
     stop_reason = "ladder_top"
@@ -1540,7 +1684,7 @@ def _measure_sessions(
         )
         below = results.get(str(_rung_below(streams, stream_count)))
         results[str(stream_count)] = section
-        if section["sessions_incomplete"]:
+        if not _qualifies(section):
             stop_reason = "incomplete_sessions"
             break
         rate = section["sessions_per_hour"]["median"]
@@ -1553,7 +1697,7 @@ def _measure_sessions(
         print(f"  session          ladder stops at {stream_count}x: {stop_reason}")
     one = results["1"]["sessions_per_hour"]["median"]
     return {
-        "steps": conversation_steps(context, settings),
+        "steps": SESSION_STEPS,
         "by_streams": results,
         "optimal_streams": _operating_point(results),
         "ladder_stop": stop_reason,
@@ -1617,10 +1761,10 @@ def _measure_stream_count(
             ])
             for position in ("first", "middle", "last")
         },
-        "sessions": sum(row["streams"] for row in batch),
+        "sessions": sum(row["sessions"] for row in batch),
         **{
             key: sum(row[key] for row in batch)
-            for key in ("sessions_incomplete", "truncated_calls",
+            for key in ("sessions_incomplete", "calls", "truncated_calls",
                         "empty_turns", "unreasoned_calls")
         },
         "cached_fraction_median": _median_known(
@@ -1629,15 +1773,20 @@ def _measure_stream_count(
     }
 
 
+def _qualifies(section: dict) -> bool:
+    """A stream count serves when at least 3/4 of its sessions completed."""
+    completed = section["sessions"] - section["sessions_incomplete"]
+    return completed * 4 >= section["sessions"] * 3
+
+
 def _operating_point(by_streams: dict) -> int | None:
-    """Every measured stream count is a candidate operating point: one whose
-    sessions all completed qualifies, and the fastest of those is optimal."""
-    complete = [
-        section for section in by_streams.values()
-        if not section["sessions_incomplete"]
+    """Every measured stream count is a candidate operating point: one that
+    qualifies is eligible, and the fastest of those is optimal."""
+    eligible = [
+        section for section in by_streams.values() if _qualifies(section)
     ]
     optimal = max(
-        complete,
+        eligible,
         key=lambda section: section["sessions_per_hour"]["median"],
         default=None,
     )
@@ -1904,10 +2053,11 @@ def _plan_lines(plan: dict, profile: str) -> list[str]:
         f"  near-context capacity: {near['target_prompt_tokens']:,}-token "
         f"prompt at streams {_stream_list(near['streams'])}",
         f"  session: {session['steps']} steps from "
-        f"{session['evidence_tokens']:,}-token evidence, turns up to "
-        f"{session['turn_output_tokens']:,} tokens, report up to "
-        f"{session['report_output_tokens']:,}, stream ladder "
-        f"{_stream_list(session['streams'])}",
+        f"{session['shared_evidence_tokens'] + session['chain_evidence_tokens']:,}"
+        f"-token openings, natural turns resent, calls up to "
+        f"{session['call_output_cap']:,} tokens, at least "
+        f"{session['min_sessions_per_batch']} sessions per batch, stream "
+        f"ladder {_stream_list(session['streams'])}",
     ]
 
 
@@ -1989,14 +2139,13 @@ def _summary_lines(result: dict) -> list[str]:
         lines.append(
             "  decode rates are per stream; sessions/h is the production metric"
         )
-        if "optimal_streams" in session:
-            optimal = session["optimal_streams"]
-            lines.append(
-                f"  optimal operating point: {optimal}x"
-                if optimal
-                else "  no stream count completed every session"
-            )
-        if session.get("ladder_stop", "ladder_top") != "ladder_top":
+        optimal = session["optimal_streams"]
+        lines.append(
+            f"  optimal operating point: {optimal}x"
+            if optimal
+            else "  no stream count completed 3/4 of its sessions"
+        )
+        if session["ladder_stop"] != "ladder_top":
             lines.append(
                 f"  ladder stopped at {list(session['by_streams'])[-1]}x: "
                 f"{session['ladder_stop'].replace('_', ' ')}"
@@ -2011,7 +2160,7 @@ def _summary_lines(result: dict) -> list[str]:
         if totals["sessions_incomplete"]:
             lines.append(
                 f"  {_plural(totals['sessions_incomplete'], 'session')} "
-                "incomplete: the report hit its cap or missed findings"
+                "incomplete: a call hit its cap or the report missed findings"
             )
         if totals["truncated_calls"]:
             lines.append(
@@ -2025,8 +2174,8 @@ def _summary_lines(result: dict) -> list[str]:
             )
         if totals["unreasoned_calls"]:
             calls = sum(
-                section["sessions"] for section in session["by_streams"].values()
-            ) * (session["steps"] + 1)
+                section["calls"] for section in session["by_streams"].values()
+            )
             lines.append(
                 f"  {totals['unreasoned_calls']} of {calls} calls streamed "
                 "no reasoning"
@@ -2080,15 +2229,16 @@ def _document_row(
     except (OSError, ValueError):
         # A truncated result is named, not hidden: it may be a lost run.
         return ["-", "-", "-", "unreadable", name]
-    if not isinstance(document, dict) or document.get("protocol") not in (
-        PROTOCOL, LEGACY_PROTOCOL
+    if not isinstance(document, dict) or (
+        document.get("protocol") != PROTOCOL
+        and document.get("protocol") not in RETIRED_PROTOCOLS
     ):
         return None
     metadata = document.get("metadata") or {}
     profile = str((document.get("settings") or {}).get("profile") or "-")
-    if document["protocol"] == LEGACY_PROTOCOL:
-        # Retained v1 history stays discoverable, marked as the old protocol.
-        profile = f"v1 {profile}"
+    if document["protocol"] in RETIRED_PROTOCOLS:
+        # Retained history stays discoverable, marked by its protocol.
+        profile = f"{document['protocol'].removeprefix('audit-')} {profile}"
     if "publishable" not in document or "publication_reasons" not in document:
         # Exactly what --show refuses to render, named the same way.
         verdict = "legacy"
@@ -2154,10 +2304,7 @@ def session_row(document: dict) -> dict:
 
     The fields are the ones a results table publishes, read as stored; the
     retained document stays the result. The host, paths and whole identity
-    objects stay out, so a serving repository can commit the row. A
-    document before SCHEMA_VERSION 8 has no optimal_streams: the row
-    derives it from the retained by_streams under the 2.3.0 amendment and
-    says so, and keeps the document's own publication verdict.
+    objects stay out, so a serving repository can commit the row.
     """
     session = document.get("audit_session")
     if document["settings"].get("profile") != "session" or not session:
@@ -2166,10 +2313,6 @@ def session_row(document: dict) -> dict:
         )
     metadata = document["metadata"]
     by_streams = session["by_streams"]
-    if "optimal_streams" in session:
-        optimal, source = session["optimal_streams"], "stored"
-    else:
-        optimal, source = _operating_point(by_streams), "derived"
     identity = metadata.get("model_identity") or {}
     reference = document.get("reference") or {}
     measured = "prompt_processing" in reference
@@ -2210,8 +2353,7 @@ def session_row(document: dict) -> dict:
             }
             for count, section in by_streams.items()
         },
-        "optimal_streams": optimal,
-        "optimal_streams_source": source,
+        "optimal_streams": session["optimal_streams"],
         "reference": {
             "pp512": reference["prompt_processing"]["tokens_per_second"][
                 "mean"
@@ -2253,11 +2395,12 @@ def _show(path: pathlib.Path, output_format: str) -> int:
         ) from None
     except (OSError, ValueError) as exc:
         raise SystemExit(f"cannot read {path}: {exc}") from exc
-    if document.get("protocol") == LEGACY_PROTOCOL:
+    retired = document.get("protocol")
+    if retired in RETIRED_PROTOCOLS:
         raise SystemExit(
-            f"{path} is an {LEGACY_PROTOCOL} document; this harness renders "
+            f"{path} is an {retired} document; this harness renders "
             f"{PROTOCOL} only. Read the JSON directly, or --show it from an "
-            f"llm-audit-bench checkout at {LEGACY_HARNESS_COMMIT}"
+            f"llm-audit-bench checkout at {RETIRED_PROTOCOLS[retired]}"
         )
     if document.get("protocol") != PROTOCOL:
         raise SystemExit(
@@ -2322,7 +2465,7 @@ def run_benchmark(
     openai_chat: Callable | None = None,
     output_format: str = "human",
 ) -> int:
-    """Run AuditBench v2, retain the JSON, and print progress plus result.
+    """Run AuditBench v4, retain the JSON, and print progress plus result.
 
     The result goes to stdout as the human summary, or as the one-line JSON
     document with output_format="json"; the JSON is retained on disk either
@@ -2518,11 +2661,11 @@ def _cli_capacity(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run AuditBench v2 against an OpenAI-compatible chat endpoint."""
+    """Run AuditBench v4 against an OpenAI-compatible chat endpoint."""
     parser = argparse.ArgumentParser(
         prog="audit-bench",
         description=(
-            "Run AuditBench v2 against an OpenAI-compatible chat endpoint. "
+            "Run AuditBench v4 against an OpenAI-compatible chat endpoint. "
             "Set AUDIT_BENCH_SAMPLING to the checkpoint's sampling, or the "
             "run is not canonical. AUDIT_BENCH_* environment variables "
             "select the profile and protocol overrides; see "

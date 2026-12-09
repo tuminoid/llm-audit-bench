@@ -7,21 +7,20 @@ import re
 import os
 import pathlib
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 from unittest import mock
 
 from audit_bench import (
-    SESSION_NOTE,
-    SESSION_REPORT_REQUEST,
-    SESSION_REPORT_TOKENS,
-    SESSION_TURN_TOKENS,
+    SESSION_CHAIN_DONE,
+    SESSION_MIN_SESSIONS,
+    SESSION_STEPS,
     Calibration,
     OpenAIChatAdapter,
     RequestResult,
     Settings,
-    _conversation_fixture,
     _file_provenance,
     _measure_conversations,
     _measure_capacity,
@@ -78,6 +77,12 @@ class _Stream:
         return iter(self.lines)
 
 
+def _is_report_call(messages: list) -> bool:
+    """The call after the last evidence file, or after a stray tool call."""
+    last = messages[-1].get("content") or ""
+    return "END OF CHAIN" in last or last == SESSION_CHAIN_DONE
+
+
 def _fake_session_chat(requests: list, completion: int = 40):
     """Stateless thread-safe streamed fake deriving usage from the messages.
 
@@ -105,7 +110,7 @@ def _fake_session_chat(requests: list, completion: int = 40):
                 "cached_tokens": prompt - 400 if len(messages) > 3 else 0
             },
         }
-        report = messages[-1].get("content") == SESSION_REPORT_REQUEST
+        report = _is_report_call(messages)
         # The report names every finding the chain carried.
         findings = re.findall(r"FINDING: (\S+)", " ".join(
             item.get("content") or "" for item in messages
@@ -123,6 +128,7 @@ def _fake_session_chat(requests: list, completion: int = 40):
             "timing": {"first_token_seconds": 0.5, "total_seconds": 1.5},
             "reasoning_chars": 12,
             "reasoning_text": "step thought",
+            "reasoning_field": "reasoning",
             "tool_calls": 0 if report else 1,
         }
 
@@ -142,13 +148,15 @@ class AuditBenchTest(unittest.TestCase):
         self.assertEqual(plan["capacity_near"]["target_prompt_tokens"], 122880)
         self.assertEqual(plan["capacity_near"]["streams"], [1, 2])
         session = plan["session"]
-        # 32,768 + 9 * (8,192 + 256) + 16,384 per stream, no shared-prefix
-        # credit: two fit the 285k pool.
-        self.assertEqual(session["steps"], 9)
-        self.assertEqual(session["per_stream_kv_demand"], 125184)
+        # One configured context per stream, no shared-prefix credit: two
+        # fit the 285k pool. Calls are capped at a quarter of the context.
+        self.assertEqual(session["steps"], SESSION_STEPS)
+        self.assertEqual(session["per_stream_kv_demand"], 131072)
         self.assertEqual(session["streams"], [1, 2])
-        self.assertEqual(session["turn_output_tokens"], SESSION_TURN_TOKENS)
-        self.assertEqual(session["report_output_tokens"], SESSION_REPORT_TOKENS)
+        self.assertEqual(session["call_output_cap"], 32768)
+        self.assertEqual(session["shared_evidence_tokens"], 20480)
+        self.assertEqual(session["chain_evidence_tokens"], 31744)
+        self.assertEqual(session["min_sessions_per_batch"], SESSION_MIN_SESSIONS)
         self.assertFalse(plan["preferred_256k_context"])
         self.assertNotIn("decode", plan)
         self.assertNotIn("audit_phases", plan)
@@ -168,17 +176,18 @@ class AuditBenchTest(unittest.TestCase):
         plan = build_plan(262144, settings(), 8, 2748350)
         self.assertEqual(plan["capacity_near"]["target_prompt_tokens"], 245760)
         self.assertEqual(plan["capacity_near"]["streams"], [1, 8])
-        self.assertEqual(plan["session"]["steps"], 16)
-        self.assertEqual(plan["session"]["per_stream_kv_demand"], 184320)
+        self.assertEqual(plan["session"]["per_stream_kv_demand"], 262144)
+        self.assertEqual(plan["session"]["call_output_cap"], 65536)
         self.assertEqual(plan["session"]["streams"], [1, 2, 4, 8])
         self.assertTrue(plan["preferred_256k_context"])
 
-    def test_720k_plan_takes_the_largest_candidate_the_pool_holds(self):
-        # 746,553 tokens hold four 184,320-token sessions: candidates
-        # 1/2/4 fit, so the ladder tops out at 4x.
-        plan = build_plan(737280, settings(), 8, 746553)
-        self.assertEqual(plan["capacity_near"]["streams"], [1])
+    def test_1m_plan_takes_the_largest_candidate_the_pool_holds(self):
+        # 4,300,000 tokens hold four 1,048,576-token sessions: candidates
+        # 1/2/4 fit, so the ladder tops out at 4x; the call cap stops at
+        # 131,072.
+        plan = build_plan(1048576, settings(), 8, 4300000)
         self.assertEqual(plan["session"]["streams"], [1, 2, 4])
+        self.assertEqual(plan["session"]["call_output_cap"], 131072)
 
     def test_capacity_proof_runs_once_per_stream_count(self):
         adaptive = dataclasses.replace(
@@ -398,98 +407,109 @@ class AuditBenchTest(unittest.TestCase):
 
     def _session_settings(self, **overrides):
         base = dataclasses.replace(
-            settings(), min_samples=2, sample_agreement=0.5, conv_max_steps=3
+            settings(), min_samples=2, sample_agreement=0.5
         )
         return dataclasses.replace(base, **overrides)
 
-    def test_session_scripts_every_turn_and_measures_the_server(self):
-        requests: list = []
+    def _one_rung(self, chat, context=131072, **overrides):
+        overrides = {"min_samples": 1, "samples": 1, **overrides}
         with contextlib.redirect_stdout(io.StringIO()):
             measured = _measure_sessions(
-                _fake_session_chat(requests), CALIBRATION, 131072,
-                self._session_settings(), (1,),
+                chat, CALIBRATION, context,
+                self._session_settings(**overrides), (1,),
             )
-        one = measured["by_streams"]["1"]
-        self.assertEqual(len(one["samples"]), 2)
+        return measured["by_streams"]["1"]
+
+    def test_session_resends_the_models_turns_and_measures_the_server(self):
+        requests: list = []
+        fake = _fake_session_chat(requests)
+
+        def noting(messages, tools, max_tokens, sampling=None, stream=False):
+            body = fake(messages, tools, max_tokens, sampling, stream)
+            if not _is_report_call(messages):
+                body["choices"][0]["message"]["content"] = (
+                    f"note {len(messages)}")
+            return body
+
+        one = self._one_rung(noting)
+        # A 1x rung drains a queue of sessions, one after another.
+        self.assertEqual(one["sessions"], SESSION_MIN_SESSIONS)
+        self.assertEqual(one["calls"], SESSION_MIN_SESSIONS * (SESSION_STEPS + 1))
         session = one["samples"][0]["per_stream"][0]
-        self.assertEqual(session["steps"], 3)
-        self.assertEqual(len(session["per_step"]), 3)
-        # Four calls of 40 tokens; decode is (40 - 1) tokens over the
+        self.assertEqual(len(session["per_step"]), SESSION_STEPS)
+        # Eleven calls of 40 tokens; decode is (40 - 1) tokens over the
         # second after the first token, prefill the uncached prompt over
         # time to first token.
-        self.assertEqual(session["output_tokens"], 160)
+        self.assertEqual(session["output_tokens"], 11 * 40)
         self.assertAlmostEqual(
             session["report"]["decode_tokens_per_second"], 39.0
         )
         self.assertAlmostEqual(
-            session["turn_decode_tokens_per_second"]["first"], 39.0
+            session["prefill_tokens_per_second"], (1000 + 10 * 400) / 5.5
         )
-        self.assertAlmostEqual(
-            session["prefill_tokens_per_second"], (1000 + 3 * 400) / 2.0
-        )
+        self.assertEqual(session["report_findings_recalled"], 20)
         self.assertTrue(session["complete"])
         self.assertGreater(one["sessions_per_hour"]["median"], 0)
-        self.assertEqual(measured["scaling_vs_1x"]["1"], 1.0)
-        # First sample: three natural-length turns, then the report, every
-        # call streamed at the declared sampling with no control message.
-        first = requests[:4]
-        self.assertEqual(
-            [item["max_tokens"] for item in first],
-            [SESSION_TURN_TOKENS] * 3 + [SESSION_REPORT_TOKENS],
-        )
+        # Every call streams at the declared sampling under the client cap,
+        # a quarter of the context; no control message, no user turn after
+        # the opening: the report follows the last tool result.
+        first = requests[:SESSION_STEPS + 1]
         for item in first:
+            self.assertEqual(item["max_tokens"], 32768)
             self.assertTrue(item["stream"])
             self.assertEqual(item["sampling"], {"temperature": 0.6})
-            for message in item["messages"]:
-                self.assertNotIn(
-                    "BENCHMARK CONTROL", message.get("content") or ""
-                )
-        report_messages = first[3]["messages"]
-        self.assertEqual(report_messages[-1]["content"], SESSION_REPORT_REQUEST)
-        # The scripted assistant turn replaced the model's own output.
-        scripted = report_messages[2]
-        self.assertEqual(scripted["role"], "assistant")
+        report_messages = first[-1]["messages"]
         self.assertEqual(
-            json.loads(
-                scripted["tool_calls"][0]["function"]["arguments"]
-            )["path"],
-            "file_001",
+            [m["role"] for m in report_messages].count("user"), 1
+        )
+        self.assertIn("END OF CHAIN", report_messages[-1]["content"])
+        # The model's own turn goes back with its reasoning, under the
+        # field the server streamed it in, and the scripted read.
+        turn = report_messages[2]
+        self.assertEqual(turn["role"], "assistant")
+        self.assertEqual(turn["content"], "note 2")
+        self.assertEqual(turn["reasoning"], "step thought")
+        self.assertEqual(
+            json.loads(turn["tool_calls"][0]["function"]["arguments"]),
+            {"path": "file_001"},
         )
         self.assertIn("file_001", report_messages[3]["content"])
-        self.assertNotIn("reasoning", scripted)
 
-    def test_session_resends_reasoning_only_when_preserved(self):
-        requests: list = []
-        with contextlib.redirect_stdout(io.StringIO()):
-            _measure_sessions(
-                _fake_session_chat(requests), CALIBRATION, 131072,
-                self._session_settings(preserve_reasoning=True), (1,),
-            )
-        report_messages = requests[3]["messages"]
-        scripted = [m for m in report_messages if m["role"] == "assistant"]
-        self.assertEqual(len(scripted), 3)
-        for message in scripted:
-            self.assertEqual(message["reasoning"], "step thought")
-            self.assertEqual(message["content"], SESSION_NOTE)
+    def test_session_answers_stray_tool_calls_after_the_chain(self):
+        def calling(times):
+            def chat(messages, tools, max_tokens, sampling=None, stream=False):
+                body = _fake_session_chat([])(messages, tools, max_tokens,
+                                              sampling, stream)
+                strays = sum(m.get("content") == SESSION_CHAIN_DONE
+                             for m in messages)
+                if _is_report_call(messages) and strays < times:
+                    body["choices"][0]["message"]["content"] = ""
+                    body["tool_calls"] = 1
+                return body
+            return chat
 
-    def test_preserved_reasoning_reserves_a_turn_cap_per_step(self):
+        session = self._one_rung(calling(1))["samples"][0]["per_stream"][0]
+        self.assertEqual(len(session["per_step"]), SESSION_STEPS + 1)
+        self.assertTrue(session["complete"])
+        # A model that keeps calling gets two answers; its third call is
+        # the report, and it wrote none.
+        session = self._one_rung(calling(9))["samples"][0]["per_stream"][0]
+        self.assertEqual(len(session["per_step"]), SESSION_STEPS + 2)
+        self.assertEqual(session["report_findings_recalled"], 0)
+        self.assertFalse(session["complete"])
+
+    def test_preserved_reasoning_reserves_a_turn_per_conversation_step(self):
         kept = dataclasses.replace(settings(), preserve_reasoning=True)
         # 256k still fits the 16-step chain with the reserve; 128k does not.
         self.assertEqual(
-            build_plan(262144, kept, 8, 2748350)["session"]["steps"], 16
+            build_plan(262144, kept, 8, 2748350)["conversation"]["steps"], 16
         )
         self.assertEqual(
-            build_plan(131072, settings(), 2, 285696)["session"]["steps"], 9
+            build_plan(131072, settings(), 2, 285696)["conversation"]["steps"],
+            9,
         )
         self.assertLess(
-            build_plan(131072, kept, 2, 285696)["session"]["steps"], 9
-        )
-        # Admission sizes each stream with the same reserve.
-        plain = build_plan(262144, settings(), 8, 2748350)["session"]
-        resent = build_plan(262144, kept, 8, 2748350)["session"]
-        self.assertEqual(
-            resent["per_stream_kv_demand"] - plain["per_stream_kv_demand"],
-            16 * 2048,
+            build_plan(131072, kept, 2, 285696)["conversation"]["steps"], 9
         )
 
     def test_session_flags_an_empty_report_without_padding(self):
@@ -499,64 +519,48 @@ class AuditBenchTest(unittest.TestCase):
             body["choices"][0]["message"]["content"] = ""
             return body
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            measured = _measure_sessions(
-                silent, CALIBRATION, 131072, self._session_settings(), (1,),
-            )
-        one = measured["by_streams"]["1"]
-        self.assertEqual(one["sessions_incomplete"], 2)
+        one = self._one_rung(silent)
+        self.assertEqual(one["sessions_incomplete"], SESSION_MIN_SESSIONS)
+        # Only completed sessions count toward the rate.
+        self.assertEqual(one["sessions_per_hour"]["median"], 0)
         report = one["samples"][0]["per_stream"][0]["report"]
         self.assertEqual(report["content_chars"], 0)
 
-    def test_session_health_counts_caps_and_missed_findings(self):
-        def forgetful(messages, tools, max_tokens, sampling=None,
-                      stream=False):
+    @staticmethod
+    def _dropping(count, capped=False):
+        """A fake whose report drops COUNT findings; capped turns optional."""
+        def chat(messages, tools, max_tokens, sampling=None, stream=False):
             body = _fake_session_chat([])(messages, tools, max_tokens,
                                           sampling, stream)
-            if messages[-1].get("content") == SESSION_REPORT_REQUEST:
-                # One finding dropped from an otherwise complete report.
-                text = body["choices"][0]["message"]["content"]
-                body["choices"][0]["message"]["content"] = text.rsplit(
-                    ",", 1)[0]
-            else:
+            message = body["choices"][0]["message"]
+            if _is_report_call(messages):
+                if count:
+                    message["content"] = message["content"].rsplit(
+                        ",", count)[0]
+            elif capped:
                 body["choices"][0]["finish_reason"] = "length"
             return body
+        return chat
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            measured = _measure_sessions(
-                forgetful, CALIBRATION, 131072,
-                self._session_settings(min_samples=1, samples=1), (1,),
-            )
-        one = measured["by_streams"]["1"]
+    def test_session_health_counts_caps_and_missed_findings(self):
+        # A capped call is a runaway: the session is incomplete even though
+        # its report names every finding.
+        one = self._one_rung(self._dropping(0, capped=True))
         session = one["samples"][0]["per_stream"][0]
-        self.assertEqual(session["report_findings_recalled"], 2)
+        self.assertEqual(session["report_findings_recalled"], 20)
+        self.assertEqual(session["truncated_calls"], SESSION_STEPS)
         self.assertFalse(session["complete"])
-        self.assertEqual(one["truncated_calls"], 3)
-        self.assertEqual(one["sessions_incomplete"], 1)
+        self.assertEqual(one["truncated_calls"],
+                         SESSION_MIN_SESSIONS * SESSION_STEPS)
+        self.assertEqual(one["sessions_incomplete"], SESSION_MIN_SESSIONS)
 
-    def test_long_report_may_omit_one_finding(self):
-        def forgetful(messages, tools, max_tokens, sampling=None,
-                      stream=False):
-            body = _fake_session_chat([])(messages, tools, max_tokens,
-                                          sampling, stream)
-            if messages[-1].get("content") == SESSION_REPORT_REQUEST:
-                text = body["choices"][0]["message"]["content"]
-                body["choices"][0]["message"]["content"] = text.rsplit(
-                    ",", 1)[0]
-            return body
-
-        with contextlib.redirect_stdout(io.StringIO()):
-            measured = _measure_sessions(
-                forgetful, CALIBRATION, 262144,
-                self._session_settings(min_samples=1, samples=1,
-                                       conv_max_steps=8), (1,),
-            )
-        one = measured["by_streams"]["1"]
-        session = one["samples"][0]["per_stream"][0]
-        self.assertEqual(session["steps"], 8)
-        self.assertEqual(session["report_findings_recalled"], 7)
+    def test_report_may_omit_one_finding_in_eight(self):
+        session = self._one_rung(self._dropping(2))["samples"][0]["per_stream"][0]
+        self.assertEqual(session["report_findings_recalled"], 18)
         self.assertTrue(session["complete"])
-        self.assertEqual(one["sessions_incomplete"], 0)
+        session = self._one_rung(self._dropping(3))["samples"][0]["per_stream"][0]
+        self.assertEqual(session["report_findings_recalled"], 17)
+        self.assertFalse(session["complete"])
 
     def test_report_recall_folds_typographic_dashes(self):
         # Nemotron 3.5 Lightning writes some reports with U+2011 in every
@@ -565,30 +569,27 @@ class AuditBenchTest(unittest.TestCase):
                         stream=False):
             body = _fake_session_chat([])(messages, tools, max_tokens,
                                           sampling, stream)
-            if messages[-1].get("content") == SESSION_REPORT_REQUEST:
+            if _is_report_call(messages):
                 message = body["choices"][0]["message"]
-                message["content"] = message["content"].replace("-", "\u2011")
+                message["content"] = message["content"].replace("-", "‑")
             return body
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            measured = _measure_sessions(
-                typographic, CALIBRATION, 262144,
-                self._session_settings(min_samples=1, samples=1,
-                                       conv_max_steps=8), (1,),
-            )
-        session = measured["by_streams"]["1"]["samples"][0]["per_stream"][0]
-        self.assertEqual(session["report_findings_recalled"], 8)
+        session = self._one_rung(typographic)["samples"][0]["per_stream"][0]
+        self.assertEqual(session["report_findings_recalled"], 20)
         self.assertTrue(session["complete"])
 
     def test_session_extends_on_rate_disagreement_not_wall_time(self):
         calls = {"n": 0}
+        lock = threading.Lock()
 
         def drifting(messages, tools, max_tokens, sampling=None, stream=False):
             body = _fake_session_chat([])(messages, tools, max_tokens,
                                           sampling, stream)
-            calls["n"] += 1
+            with lock:
+                calls["n"] += 1
+                later = calls["n"] > SESSION_MIN_SESSIONS * (SESSION_STEPS + 1)
             # The second sample's server decodes twice as slowly.
-            if calls["n"] > 4:
+            if later:
                 body["timing"] = {"first_token_seconds": 0.5,
                                   "total_seconds": 2.5}
             return body
@@ -610,31 +611,26 @@ class AuditBenchTest(unittest.TestCase):
         self.assertEqual(set(measured["by_streams"]), {"1", "2"})
         two = measured["by_streams"]["2"]
         self.assertEqual(len(two["samples"]), 2)
-        self.assertEqual(len(two["samples"][0]["per_stream"]), 2)
+        self.assertEqual(two["sessions"], 2 * SESSION_MIN_SESSIONS)
         self.assertGreater(two["sessions_per_hour"]["median"], 0)
         self.assertIn("2", measured["scaling_vs_1x"])
         self.assertIn(measured["optimal_streams"], (1, 2))
-        steps_a, evidence_a, _, files_a = _conversation_fixture(
-            CALIBRATION, 131072, self._session_settings(), 900000, 901000
+        openings = [item["messages"][1]["content"] for item in requests
+                    if len(item["messages"]) == 2]
+        batch = openings[:SESSION_MIN_SESSIONS]
+        shared = os.path.commonprefix(batch)
+        # Same repository context: the shared evidence is byte-identical,
+        # so concurrent agents can share the cache; each session's own
+        # chain differs from there, and the next sample from the start.
+        self.assertGreater(len(shared), len(batch[0]) // 3)
+        self.assertEqual(len(set(batch)), SESSION_MIN_SESSIONS)
+        self.assertLess(
+            len(os.path.commonprefix([batch[0], openings[SESSION_MIN_SESSIONS]])),
+            len(shared),
         )
-        steps_b, evidence_b, _, files_b = _conversation_fixture(
-            CALIBRATION, 131072, self._session_settings(), 900000, 902000
-        )
-        self.assertEqual(steps_a, steps_b)
-        # Same repository context: the shared evidence prefix is
-        # byte-identical, so concurrent agents can share the cache.
-        self.assertEqual(evidence_a, evidence_b)
-        # Same file names, divergent contents: distinct work per agent.
-        self.assertEqual(list(files_a), list(files_b))
-        self.assertNotEqual(files_a["file_001"], files_b["file_001"])
 
     def _one_session(self, chat):
-        with contextlib.redirect_stdout(io.StringIO()):
-            measured = _measure_sessions(
-                chat, CALIBRATION, 131072,
-                self._session_settings(min_samples=1, samples=1), (1,),
-            )
-        return measured["by_streams"]["1"]["samples"][0]["per_stream"][0]
+        return self._one_rung(chat)["samples"][0]["per_stream"][0]
 
     @staticmethod
     def _patched(**changes):
@@ -677,17 +673,12 @@ class AuditBenchTest(unittest.TestCase):
         def untimed(messages, tools, max_tokens, sampling=None, stream=False):
             body = _fake_session_chat([])(messages, tools, max_tokens,
                                           sampling, stream)
-            if messages[-1].get("content") != SESSION_REPORT_REQUEST:
+            if not _is_report_call(messages):
                 body["timing"] = {"first_token_seconds": None,
                                   "total_seconds": 1}
             return body
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            measured = _measure_sessions(
-                untimed, CALIBRATION, 131072,
-                self._session_settings(min_samples=1, samples=1), (1,),
-            )
-        session = measured["by_streams"]["1"]["samples"][0]["per_stream"][0]
+        session = self._one_session(untimed)
         self.assertTrue(session["complete"])
         self.assertIsNone(session["turn_decode_tokens_per_second"]["first"])
 
@@ -835,8 +826,8 @@ class AuditBenchTest(unittest.TestCase):
         result, text = self._run_fake_protocol({"AUDIT_BENCH_GATE_CMD": ""})
         self.assertEqual(result, 0)
         report = json.loads(text.splitlines()[-1])
-        self.assertEqual(report["schema_version"], 9)
-        self.assertEqual(report["protocol"], "audit-v2")
+        self.assertEqual(report["schema_version"], 10)
+        self.assertEqual(report["protocol"], "audit-v4")
         self.assertFalse(report["publishable"])
         self.assertEqual(
             report["settings"]["sampling"],
@@ -863,36 +854,43 @@ class AuditBenchTest(unittest.TestCase):
         _, summary = self._run_fake_protocol(
             {"AUDIT_BENCH_GATE_CMD": ""}, "human", openai_chat=capped
         )
-        self.assertIn("1 session incomplete", summary)
-        self.assertIn("3 calls hit the output cap", summary)
-        self.assertIn("no stream count completed every session", summary)
+        self.assertIn(f"{SESSION_MIN_SESSIONS} sessions incomplete", summary)
+        self.assertIn(
+            f"{SESSION_MIN_SESSIONS * (SESSION_STEPS + 1)} calls hit the "
+            "output cap", summary)
+        self.assertIn("no stream count completed 3/4 of its sessions", summary)
 
-    def test_operating_point_is_the_fastest_complete_stream_count(self):
-        def section(streams, rate, incomplete):
-            return {"streams": streams, "sessions_incomplete": incomplete,
-                    "sessions_per_hour": {"median": rate}}
+    @staticmethod
+    def _section(streams, rate, incomplete, sessions=4):
+        return {"streams": streams, "sessions": sessions,
+                "sessions_incomplete": incomplete,
+                "sessions_per_hour": {"median": rate}}
 
-        # 1x qualifies on its own when 4x drops a session, even though 4x
-        # measured faster; the faster complete count wins otherwise.
+    def test_operating_point_is_the_fastest_qualifying_stream_count(self):
+        section = self._section
+        # A rung qualifies with up to a quarter of its sessions incomplete:
+        # one in four still serves, two in four do not.
+        self.assertEqual(
+            _operating_point({"1": section(1, 20.3, 0), "4": section(4, 21.0, 1)}),
+            4,
+        )
         self.assertEqual(
             _operating_point({"1": section(1, 20.3, 0), "4": section(4, 21.0, 2)}),
             1,
         )
         self.assertEqual(
-            _operating_point({"1": section(1, 8.0, 0), "4": section(4, 8.7, 0)}),
-            4,
-        )
-        self.assertEqual(
-            _operating_point({"1": section(1, 8.0, 1), "4": section(4, 8.7, 1)}),
+            _operating_point({"1": section(1, 8.0, 2), "4": section(4, 8.7, 3)}),
             None,
         )
 
-    def _ladder(self, rates, incomplete=()):
-        """Climb 1/2/4/8 with each rung's median rate given by stream count."""
+    def _ladder(self, rates, incomplete=None):
+        """Climb 1/2/4/8 with each rung's median rate given by stream count
+        and its incomplete sessions, of 8, by INCOMPLETE."""
+        incomplete = incomplete or {}
+
         def rung(chat, calibration, context, settings, stream_count):
-            return {"streams": stream_count,
-                    "sessions_incomplete": int(stream_count in incomplete),
-                    "sessions_per_hour": {"median": rates[stream_count]}}
+            return self._section(stream_count, rates[stream_count],
+                                 incomplete.get(stream_count, 0), sessions=8)
 
         with mock.patch("audit_bench._measure_stream_count", rung), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -902,22 +900,21 @@ class AuditBenchTest(unittest.TestCase):
             )
 
     def test_ladder_climbs_while_each_rung_gains_the_threshold(self):
-        measured = self._ladder({1: 2.0, 2: 3.0, 4: 3.4, 8: 4.0})
+        measured = self._ladder({1: 2.0, 2: 3.0, 4: 3.4, 8: 4.0}, {4: 2})
         self.assertEqual(list(measured["by_streams"]), ["1", "2", "4", "8"])
         self.assertEqual(measured["ladder_stop"], "ladder_top")
         self.assertEqual(measured["optimal_streams"], 8)
 
     def test_ladder_stops_at_the_first_rung_gaining_too_little(self):
         # 2x gains 9% over 1x: 4x and 8x never run, 2x is still the fastest
-        # complete rung and is published.
+        # qualifying rung and is published.
         measured = self._ladder({1: 20.0, 2: 21.8, 4: 30.0, 8: 40.0})
         self.assertEqual(list(measured["by_streams"]), ["1", "2"])
         self.assertEqual(measured["ladder_stop"], "gain_below_threshold")
         self.assertEqual(measured["optimal_streams"], 2)
 
-    def test_ladder_stops_at_a_rung_with_an_incomplete_session(self):
-        measured = self._ladder({1: 8.0, 2: 12.0, 4: 30.0, 8: 40.0},
-                                incomplete=(2,))
+    def test_ladder_stops_below_three_quarters_complete(self):
+        measured = self._ladder({1: 8.0, 2: 12.0, 4: 30.0, 8: 40.0}, {2: 3})
         self.assertEqual(list(measured["by_streams"]), ["1", "2"])
         self.assertEqual(measured["ladder_stop"], "incomplete_sessions")
         self.assertEqual(measured["optimal_streams"], 1)
@@ -988,17 +985,17 @@ class AuditBenchTest(unittest.TestCase):
             self.assertEqual(len(retained), 1)
             self.assertIn(f"json: {retained[0]}", text)
             report = json.loads(retained[0].read_text(encoding="utf-8"))
-        self.assertEqual(report["schema_version"], 9)
+        self.assertEqual(report["schema_version"], 10)
         self.assertEqual(report["artifact_path"], str(retained[0]))
         self.assertIn("audit_session", report)
 
     def test_human_summary_reports_capacity_and_sessions(self):
         _, text = self._run_fake_protocol({}, output_format="human")
         for expected in (
-            "=== audit-v2 summary: fake/fake-model ===",
+            "=== audit-v4 summary: fake/fake-model ===",
             "sampling: temperature=0.6 top_p=0.95 top_k=20",
             "near-context capacity",
-            "agent session (2 steps)",
+            f"agent session ({SESSION_STEPS} steps)",
             "sessions/h",
             "decode first/mid/last",
             "canonical=no publishable=no",
@@ -1161,6 +1158,8 @@ class AuditBenchTest(unittest.TestCase):
         self.assertEqual(body["choices"][0]["message"]["content"], "report")
         self.assertEqual((body["reasoning_chars"], body["tool_calls"]), (5, 0))
         self.assertEqual(body["reasoning_text"], "think")
+        # The field the server used, so the session resends it there.
+        self.assertEqual(body["reasoning_field"], "reasoning")
         timing = body["timing"]
         self.assertIsNotNone(timing["first_token_seconds"])
         self.assertLessEqual(
@@ -1505,7 +1504,7 @@ class CliMainTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("plan only; no server was contacted", text)
         self.assertIn("near-context capacity: 122,880-token prompt", text)
-        self.assertIn("session: 9 steps from 32,768-token evidence", text)
+        self.assertIn("session: 10 steps from 52,224-token openings", text)
         self.assertIn("canonical=yes publishable=no (dry_run", text)
         self.assertNotIn('"schema_version"', text)
 
@@ -1560,13 +1559,13 @@ class CliMainTest(unittest.TestCase):
                     ["--show", str(retained), "--format", "json"]
                 )
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(text)["protocol"], "audit-v2")
+        self.assertEqual(json.loads(text)["protocol"], "audit-v4")
 
     def test_show_rejects_a_foreign_document(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "capability.json"
             path.write_text('{"protocol": "capability-v1"}', encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "not a audit-v2"):
+            with self.assertRaisesRegex(SystemExit, "not a audit-v4"):
                 self._run_main(["--show", str(path)])
             missing = pathlib.Path(directory) / "absent.json"
             with self.assertRaisesRegex(SystemExit, "cannot read"):
@@ -1580,7 +1579,7 @@ class CliMainTest(unittest.TestCase):
             path.write_text(
                 json.dumps(
                     {
-                        "protocol": "audit-v2",
+                        "protocol": "audit-v4",
                         "canonical": True,
                         "settings": {},
                         "metadata": {},
@@ -1594,17 +1593,20 @@ class CliMainTest(unittest.TestCase):
             ):
                 self._run_main(["--show", str(path)])
 
-    def test_show_points_a_v1_document_at_its_harness(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = pathlib.Path(directory) / "v1.json"
-            path.write_text(
-                json.dumps({"protocol": "audit-v1", "canonical": True}),
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(
-                SystemExit, "audit-v1 document.*checkout at 382760d"
-            ):
-                self._run_main(["--show", str(path)])
+    def test_show_points_a_retired_document_at_its_harness(self):
+        for protocol, commit in (("audit-v1", "382760d"),
+                                 ("audit-v2", "6683241")):
+            with self.subTest(protocol=protocol), \
+                    tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "retired.json"
+                path.write_text(
+                    json.dumps({"protocol": protocol, "canonical": True}),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(
+                    SystemExit, f"{protocol} document.*checkout at {commit}"
+                ):
+                    self._run_main(["--show", str(path)])
 
     def test_cli_sessions_use_the_v1_chat_endpoint(self):
         card = mock.MagicMock()
@@ -1661,11 +1663,11 @@ class CliMainTest(unittest.TestCase):
                 archived.write_text(
                     json.dumps(
                         {
-                            "protocol": "audit-v1",
+                            "protocol": "audit-v2",
                             "canonical": True,
                             "publishable": True,
                             "publication_reasons": [],
-                            "settings": {"profile": "full"},
+                            "settings": {"profile": "session"},
                             "metadata": {
                                 "runtime": "vllm",
                                 "tag": "host",
@@ -1686,8 +1688,8 @@ class CliMainTest(unittest.TestCase):
         # Newest first, with the unusable file named rather than hidden.
         self.assertIn("campaign-1/archived.json", lines[2])
         self.assertIn("publishable", lines[2])
-        # Retained v1 history stays listed, marked as the old protocol.
-        self.assertIn("v1 full", lines[2])
+        # Retained history stays listed, marked by its retired protocol.
+        self.assertIn("v2 session", lines[2])
         self.assertIn("unreadable", lines[3])
         self.assertIn("conversation", lines[4])
         self.assertIn("session", lines[5])
@@ -1725,7 +1727,7 @@ class CliMainTest(unittest.TestCase):
             campaign = pathlib.Path(directory) / "campaign-1"
             campaign.mkdir()
             document = {
-                "protocol": "audit-v2",
+                "protocol": "audit-v4",
                 "canonical": True,
                 "publishable": True,
                 "publication_reasons": [],
@@ -1751,7 +1753,7 @@ class CliMainTest(unittest.TestCase):
                         code = main(["--show", argument])
                     self.assertEqual(code, 0)
                     self.assertIn(
-                        "=== audit-v2 summary: vllm/host ===",
+                        "=== audit-v4 summary: vllm/host ===",
                         output.getvalue(),
                     )
                     self.assertIn(
@@ -1824,8 +1826,8 @@ def session_document(**session) -> dict:
         "report_decode_tokens_per_second": 19.3,
     }
     return {
-        "protocol": "audit-v2",
-        "schema_version": 7,
+        "protocol": "audit-v4",
+        "schema_version": 10,
         "canonical": True,
         "publishable": True,
         "publication_reasons": [],
@@ -1846,16 +1848,15 @@ def session_document(**session) -> dict:
             "files": {"audit_bench": {"name": "audit_bench.py",
                                       "sha256": "h"}},
         },
-        "audit_session": {"steps": 16, "by_streams": {"1": section},
-                          **session},
+        "audit_session": {"steps": 10, "by_streams": {"1": section},
+                          "optimal_streams": 1, **session},
     }
 
 
 class SessionRowTest(unittest.TestCase):
-    def test_a_pre_2_3_0_document_derives_its_operating_point(self):
+    def test_the_row_reads_the_stored_operating_point_and_rates(self):
         row = session_row(session_document())
         self.assertEqual(row["optimal_streams"], 1)
-        self.assertEqual(row["optimal_streams_source"], "derived")
         self.assertEqual(row["streams"]["1"]["sessions_per_hour"], 6.74)
         self.assertEqual(row["streams"]["1"]["sessions_per_hour_range"],
                          [6.5, 7.0])
@@ -1863,16 +1864,6 @@ class SessionRowTest(unittest.TestCase):
         self.assertIsNone(row["reference"])
         self.assertEqual(row["model_identity"], "abc")
         self.assertEqual(row["artifact"], "x_session.json")
-
-    def test_the_derived_point_is_the_fastest_complete_count(self):
-        document = session_document()
-        by_streams = document["audit_session"]["by_streams"]
-        by_streams["2"] = {**by_streams["1"], "streams": 2,
-                           "sessions_per_hour": {"median": 9.0}}
-        by_streams["4"] = {**by_streams["1"], "streams": 4,
-                           "sessions_incomplete": 1,
-                           "sessions_per_hour": {"median": 12.0}}
-        self.assertEqual(session_row(document)["optimal_streams"], 2)
 
     def test_a_measured_reference_and_a_revision_identity(self):
         document = session_document()
@@ -1895,10 +1886,9 @@ class SessionRowTest(unittest.TestCase):
         self.assertEqual(row["measured"], "2026-12-04")
         self.assertIsNone(row["streams"]["1"]["sessions_per_hour_range"])
 
-    def test_a_stored_operating_point_is_read_not_derived(self):
+    def test_a_run_without_a_qualifying_count_has_no_operating_point(self):
         row = session_row(session_document(optimal_streams=None))
         self.assertIsNone(row["optimal_streams"])
-        self.assertEqual(row["optimal_streams_source"], "stored")
 
     def test_the_row_leaves_out_host_paths_and_identity_objects(self):
         text = json.dumps(session_row(session_document()))

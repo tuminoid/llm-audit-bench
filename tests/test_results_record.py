@@ -19,7 +19,7 @@ def session(runtime="ollama", tag="model-a", identity="a", artifact="s1.json"):
             "model": "m:tag", "configured_context": 131072, "active_slots": 1,
             "kv_pool_tokens": 131072,
             "optimal_streams": 1, "reference": None, "publishable": True,
-            "publication_reasons": [],
+            "publication_reasons": [], "protocol": "audit-v4",
             "streams": {"1": {"sessions_per_hour": 4.0, "sessions": 2, "sessions_incomplete": 0,
                               "output_tokens_per_session": 9000.0,
                               "prefill_tokens_per_second": 800.0,
@@ -34,12 +34,13 @@ def capability(runtime="ollama", tag="model-a", identity="a", artifact="c1.json"
             "audit_aptitude": {"scored": False}}
 
 
-def record(status="passed", publishable=True, optimal=1):
+def record(status="passed", publishable=True, optimal=1, protocol="audit-v4"):
     return {
         "role": "audit", "tier": "MoE", "engine": "llama.cpp", "campaign": True,
         "note": None,
         "capability": {"status": status},
-        "session": {"publishable": publishable, "optimal_streams": optimal},
+        "session": {"publishable": publishable, "optimal_streams": optimal,
+                    "protocol": protocol},
     }
 
 
@@ -137,6 +138,12 @@ class ResultsRecordTest(unittest.TestCase):
         self.assertFalse(results_record.ranked(record(publishable=False)))
         self.assertFalse(results_record.ranked(record(optimal=None)))
         self.assertFalse(results_record.ranked({**record(), "capability": None}))
+
+    def test_a_retired_protocol_row_never_ranks_and_says_why(self):
+        old = record(protocol="audit-v2")
+        self.assertFalse(results_record.ranked(old))
+        self.assertEqual(results_record.why_not_ranked(old),
+                         "measured under audit-v2; re-measure")
 
 
 def ranked_entry(rate, low, high, vuln=0.5, rate_1x=None, optimal=1):

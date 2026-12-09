@@ -38,7 +38,8 @@ HAND = ("role", "tier", "engine", "campaign", "note")
 ROLES = ("audit", "interactive")
 
 # Retained document protocol: record part and the harness module projecting it.
-PARTS = {"audit-v2": ("session", "audit_bench"),
+# A row of any other protocol stays in its record but never ranks.
+PARTS = {"audit-v4": ("session", "audit_bench"),
          "capability-v3": ("capability", "capability_check")}
 
 MARKER = re.compile(r"(<!-- results:(\w+) -->\n).*?(<!-- /results:\2 -->)", re.S)
@@ -180,6 +181,7 @@ def measured(row: dict) -> str:
 def ranked(record: dict) -> bool:
     session, capability = record.get("session"), record.get("capability")
     return bool(session and capability and capability["status"] == "passed"
+                and session["protocol"] in PARTS
                 and session["publishable"] and session["optimal_streams"])
 
 
@@ -235,9 +237,11 @@ def why_not_ranked(record: dict) -> str:
         return f"Capability Check {compatibility(capability)}"
     if not session:
         return "no session"
+    if session["protocol"] not in PARTS:
+        return f"measured under {session['protocol']}; re-measure"
     if not session["publishable"]:
         return "not publishable (" + (", ".join(session["publication_reasons"]) or "provenance") + ")"
-    return "no stream count completed every session"
+    return "no stream count completed 3/4 of its sessions"
 
 
 def operating_point(session: dict) -> str:

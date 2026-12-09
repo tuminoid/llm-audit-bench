@@ -1,6 +1,6 @@
-# AuditBench v3
+# AuditBench v4
 
-AuditBench v3 is the canonical serving benchmark for models used by agentic
+AuditBench v4 is the canonical serving benchmark for models used by agentic
 security audits and deep agentic coding sessions. It replaces
 runtime-specific prompt sizes with one protocol shared by every measured
 runtime. The harness in this repository (`audit_bench.py`) owns every
@@ -109,11 +109,11 @@ permitted configuration, not a workload change:
 A model whose card requires its prior reasoning back in the history
 (interleaved thinking: the template re-renders each past turn's reasoning,
 and the model stops reasoning when it is dropped) declares
-`AUDIT_BENCH_PRESERVE_REASONING=1`. The harness then resends each
-assistant turn's streamed reasoning as `reasoning` on that message: in the
-session, ahead of the scripted note and call; in the conversation, with the
-model's own turn. The resent reasoning grows the prefix, so the session
-reserves a turn's 2,048-token cap per step and may fit fewer steps. Recorded
+`AUDIT_BENCH_PRESERVE_REASONING=1`. The conversation then resends each
+assistant turn's streamed reasoning as `reasoning` with the model's own
+turn. The resent reasoning grows the prefix, so the conversation reserves
+2,048 tokens per step and may fit fewer steps. The session always resends
+each turn's reasoning, under the field the server streamed it in. Recorded
 as `settings.preserve_reasoning`, with the same standing as the controls
 above.
 
@@ -151,17 +151,19 @@ from publication readiness:
   therefore run a canonical experiment without being mislabeled as a retained
   result.
 - A measured run is also unpublishable when the model did not do the work:
-  `incomplete_sessions` when no measured stream count completed every
-  session (a session is incomplete when its report hit its cap or named
-  fewer than 7/8 of its findings), `noncompliant_conversation` when the
-  conversation profile was not compliant. A throughput number for work
-  that would be redone live is not a serving result.
+  `incomplete_sessions` when no measured stream count completed at least
+  3/4 of its sessions (a session is incomplete when a call hit its cap or
+  the report named fewer than 7/8 of its findings),
+  `noncompliant_conversation` when the conversation profile was not
+  compliant. A throughput number for work that would be redone live is
+  not a serving result.
 - Each measured stream count is a candidate operating point, and one
-  stream qualifies as much as N. Of the stream counts whose sessions all
-  completed, the fastest by median sessions/hour is
+  stream qualifies as much as N. Of the stream counts that completed at
+  least 3/4 of their sessions, the fastest by median sessions/hour is
   `audit_session.optimal_streams`, the operating point a result
-  publishes. A stream count with an incomplete session is reported but
-  never published as a serving rate.
+  publishes. Sessions/hour already counts completed sessions only; a
+  stream count below 3/4 is reported but never published as a serving
+  rate.
 
 The adapter hashes the files it actually executes, including deployed copies
 on remote hosts. Runtime profiles retain both parsed fields and the original
@@ -196,8 +198,9 @@ aid and never the retained result.
 contacting no server and retaining nothing. `FILE` is the name printed by
 `--list`, resolved in the retention directory, or any path that exists as
 given. It refuses a document that predates the `publishable` verdict rather
-than inferring one, and names the last harness commit that renders an
-`audit-v1` document instead of rendering it. It exits 0 whenever it printed.
+than inferring one, and names the last harness commit that renders a
+retired protocol's document (`audit-v1`, `audit-v2`) instead of rendering
+it. It exits 0 whenever it printed.
 
 `audit-bench --show FILE --format row` prints one session-profile document
 as the row a results table publishes, one JSON object: the verdicts and
@@ -205,10 +208,7 @@ their reasons, runtime, tag, model, configured context, active slots, KV
 pool, per stream count the median sessions/h with complete sessions,
 output tokens, prefill and report decode, the operating point, the
 pp512/tg128 means or null, the model digest or revision, and the file
-name. Values are read as stored. A document
-before `SCHEMA_VERSION` 8 has no `optimal_streams`; the row derives it from
-`by_streams` under the 2.3.0 rule and marks `optimal_streams_source`
-`derived`, keeping the document's own publication verdict. The host,
+name. Values are read as stored. The host,
 paths and whole identity objects are left out, so a serving repository can
 commit the row. `session_row()` is the same projection for tools that
 import the module. The row is a projection; the document is the result.
@@ -216,10 +216,10 @@ import the module. The row is a projection; the document is the result.
 `audit-bench --list` prints the retention directory and indexes what is in
 it -- time, runtime and tag, profile, verdict, and file name, newest first --
 so the retained documents are discoverable without knowing the path
-convention. Retained `audit-v1` documents are listed with a `v1` profile
-prefix. The index covers campaign subdirectories, names a file it cannot
-parse instead of hiding it, and counts unrelated JSON in the tree rather
-than presenting it as a result.
+convention. Retained documents of a retired protocol are listed with its
+version as a profile prefix, `v1` or `v2`. The index covers campaign
+subdirectories, names a file it cannot parse instead of hiding it, and
+counts unrelated JSON in the tree rather than presenting it as a result.
 
 ## Phases
 
@@ -259,22 +259,38 @@ point that holds only one near-full request runs only 1x.
 ### Agent session
 
 `AUDIT_BENCH_PROFILE=session`, the default, is the serving benchmark. One
-session is the production call pattern with the transcript scripted by the
-harness:
+session is a production analysis or review task at the size where audit
+time goes: the wall-time-weighted p75 of real tasks, measured from the
+per-call usage of production audit runs.
 
 - The opening is the audit system instruction, the `read_file` tool, and
-  `evidence_tokens` of deterministic audit evidence, which puts the first
-  call above any real agent system prompt.
-- A chain of `steps` evidence files follows, each revealed by the previous
-  tool result. For every file the harness calls the model with the
-  conversation so far, lets it write its natural turn -- reasoning, a note,
-  a tool call -- capped at 2,048 tokens, and discards the output. It then
-  appends its own scripted note, `read_file` call, and the tool result. The
-  resent prefix therefore grows identically for every model on every
-  runtime, and a model that cannot hold the protocol still yields numbers.
-- The final user turn asks for the audit report, with a fix per finding.
-  The report is the deliverable, decoded at its natural length under a
-  16,384-token cap at full conversation depth.
+  52,224 tokens of deterministic audit evidence: 20,480 shared by every
+  session of a batch, as concurrent agents on one repository share it,
+  then 31,744 of the session's own.
+- A chain of 10 evidence files follows, each revealed by the previous tool
+  result: 2,048 tokens of evidence and two `FINDING:` blocks, each naming
+  a weakness, its file and line, the code, and the route and parameter
+  that reach it.
+- The system instruction is the output contract of a real audit: after
+  each file, a working note per new finding (evidence, exploit, reach,
+  open questions); after the last, a report with one section per finding
+  (the finding quoted exactly, description, impact, exploit scenario, a fix
+  and a regression test as code).
+- On every call the model writes its natural turn -- reasoning, text, a
+  tool call -- and that turn goes back into the history as a client sends
+  it: its text, and its reasoning under the field the server streamed it
+  in. The model's own tool call is replaced by the scripted read of the
+  next file, so every model reads the same evidence, while its verbosity
+  and long thinking cost context and time as they do live.
+- After the last file the model writes the report unprompted, as under a
+  live client: a new user turn would make reasoning-aware templates drop
+  every earlier turn's reasoning and break the resent prefix. A stray tool
+  call after the chain is answered that the chain is complete, at most
+  twice; the call after the second answer is the report.
+
+Every call is capped at a quarter of the configured context, at most
+131,072 tokens: a client's cap, which long thinking and a full report fit
+and only a runaway reaches. The final depth is about 80k tokens.
 
 No call carries any control message and the corpus carries no instruction:
 turns and the report are whatever the model writes. Natural lengths are
@@ -282,17 +298,15 @@ recorded, never rejected, padded or retried -- a verbose model costs
 sessions per hour live too.
 
 The report is judged, because it is the session's deliverable. A session is
-complete when the report ends on its own, not at its cap, and names at least
-7/8 of the `FINDING:` tokens the chain carried: one omission in a 16-finding
-report is an edit in a live audit, a short report is a redo. Incomplete
-sessions are counted per stream count; a stream count with one is never
-published, and a run with no complete stream count is unpublishable. Three
-call-level facts are counted without gating: calls that hit their cap (long
-thinking and a runaway both end there, and the count is the evidence), turns
-that ended with neither text nor a tool call, and calls that streamed no
-reasoning, which on a reasoning model means it answered without thinking.
-Fitness in Capability Check v3 judges model behavior at sampling;
-these counts show whether the same behavior appears at depth.
+complete when no call hit the cap and the report names at least 7/8 of the
+20 finding tokens: one omission in a long report is an edit in a live
+audit, a runaway or a short report is a redo. A report the server put
+wholly in a reasoning field is no report: a client shows no answer either.
+Three call-level facts are counted without gating: calls that hit the cap,
+turns that ended with neither text nor a tool call, and calls that
+streamed no reasoning, which on a reasoning model means it answered
+without thinking. Fitness in Capability Check v3 judges model behavior at
+sampling; these counts show whether the same behavior appears at depth.
 
 Every call streams with `stream_options.include_usage`. The first streamed
 delta that carries anything but the role -- content, a reasoning field under
@@ -302,48 +316,48 @@ without one, a usage chunk without token counts, or a call that reports more
 than one token but streamed no delta, is an error. An end-of-turn-only answer
 streams nothing and counts wholly as prefill.
 
+A batch is N streams draining a queue of at least four sessions -- N when N
+is larger -- so a low rung is not at the mercy of one long report.
+Sessions/hour counts completed sessions only: an incomplete one spent its
+time and delivered nothing, as a live redo does. A stream count qualifies
+when at least 3/4 of its sessions completed.
+
 The session climbs a stream ladder: the canonical candidates that fit active
 admission and the KV pool, from 1 upwards. The next rung runs only when the
-current one completed every session and, above 1x, its median sessions/hour
-gained at least the stream gain over the rung below; otherwise the ladder
-stops there and records why (`audit_session.ladder_stop`:
-`gain_below_threshold`, `incomplete_sessions`, or `ladder_top` when every
-admitted rung ran). A rung that dropped a session is no baseline for the
-next, and concurrency that stopped paying is not worth the memory it holds.
-Per-stream demand is the final resent
-conversation plus the report cap, with no shared-prefix credit, so admission
-never depends on cache behavior. Within one sample batch every stream
-carries the identical system message, evidence, and opening turn --
-concurrent agents working the same repository -- so a prefix cache may share
-their evidence; each stream's file chain diverges from its first tool
-result. Streams start together on a barrier and then free-run their own
-loops, so natural desync develops exactly as independent agents drift
-apart.
+current one qualifies and, above 1x, its median sessions/hour gained at
+least the stream gain over the rung below; otherwise the ladder stops there
+and records why (`audit_session.ladder_stop`: `gain_below_threshold`,
+`incomplete_sessions`, or `ladder_top` when every admitted rung ran). A rung
+that fails more often is no baseline for the next, and concurrency that
+stopped paying is not worth the memory it holds. Turns are resent at their
+natural length, so a session may grow to the whole configured context:
+each stream is admitted one configured context of KV, with no
+shared-prefix credit, so admission never depends on cache behavior.
+Streams start together on a barrier and then free-run, so natural desync
+develops exactly as independent agents drift apart.
 
 | Setting | Canonical value |
 | -- | --: |
-| `AUDIT_BENCH_CONV_EVIDENCE` | 32,768 |
-| `AUDIT_BENCH_CONV_TOOL_TOKENS` | 8,192 |
-| `AUDIT_BENCH_CONV_MAX_STEPS` | 16 |
-| Turn output cap | 2,048 |
-| Report output cap | 16,384 |
-
-The file count auto-scales so the final conversation stays within 7/8 of the
-configured context, capped at `AUDIT_BENCH_CONV_MAX_STEPS`; at 262,144 the
-turns run from about 33k to about 160k tokens and the report at about 168k.
+| Opening evidence, shared / own | 20,480 / 31,744 |
+| Evidence files | 10 |
+| Tool result evidence | 2,048 |
+| Findings per file | 2 |
+| Call output cap | context / 4, at most 131,072 |
+| Sessions per batch | at least 4 |
+| Qualifying completion | 3/4 of a rung's sessions |
 
 Reported metrics per stream count, median plus range where sampled:
 
 | Metric | Meaning |
 | -- | -- |
-| Sessions/hour | Streams times 3600 over batch wall; the production metric |
+| Sessions/hour | Completed sessions times 3600 over batch wall; the production metric |
 | Scaling versus 1x | Sessions/hour over the 1x median |
 | Output tokens per session | Every turn plus the report, server-counted |
 | Prefill tok/s | Uncached prompt tokens over time to first token, summed over a session's calls; absent when the server does not report cached tokens |
 | Turn decode tok/s | Per stream, at the first, middle, and last turn: the decode curve against depth |
 | Report decode tok/s | Per stream, the deliverable at full depth: the robust decode figure |
 | Cached fraction | Server-reported cached prompt tokens over prompt tokens |
-| Complete sessions | Sessions whose report ended on its own and recalled at least 7/8 of its findings, of all sessions |
+| Complete sessions | Sessions with no capped call whose report recalled at least 7/8 of its findings, of all sessions |
 | Truncated calls, empty turns, unreasoned calls | Counted health facts, never gating |
 
 A short turn -- a sentence and a tool call -- times its decode over few
@@ -361,7 +375,7 @@ cached fractions are read against it.
 ### Audit conversation
 
 `AUDIT_BENCH_PROFILE=conversation` is the model-usability check: the model
-itself drives the tool loop over the same fixture and must stop with a
+itself drives the tool loop over its own fixture and must stop with a
 verdict. Non-compliance means the model deviated from the fixture protocol;
 it is not evidence about server performance, and it does not prove the model
 unusable in production, whose prompting differs from this fixture. Run it
@@ -407,7 +421,7 @@ reasoning channel; only a verdict with files remaining, or tool calls until
 the `steps + 4` turn budget runs out, is genuine protocol non-compliance.
 
 Conversations/hour and sessions/hour are different quantities -- the
-session scripts its transcript -- and are never compared.
+session scripts its evidence chain -- and are never compared.
 
 ## Tuning before a canonical run
 
@@ -477,9 +491,9 @@ canonicality; the command used is recorded in the result's settings.
 ## Existing measurements
 
 Measured results, host inventories, and operating points live with the
-serving-configuration repositories, never in this one. Do not combine an
-`audit-v1` result with an `audit-v2` one, and do not derive a missing value
-from an old rate or multiplier.
+serving-configuration repositories, never in this one. Do not combine
+results of different protocols (`audit-v1`, `audit-v2`, `audit-v4`), and do
+not derive a missing value from an old rate or multiplier.
 
 ## Amendment: AuditBench v2 (2026-09-26)
 
@@ -608,3 +622,54 @@ stays `audit-v2`, so v3 results and 2.x results compare as the 2.x
 amendments state, and `audit-v1` stays incomparable. The module's
 docstrings and help text still say v2: renaming them changes the harness
 hash, so it waits for a release that changes the code.
+
+## Amendment: AuditBench v4 (2026-12-09)
+
+v4 replaces the session's workload and its scoring. `PROTOCOL` is
+`audit-v4` and `SCHEMA_VERSION` is 10; `audit-v2` results remain history
+under their own protocol, are never compared with v4, and every host is
+re-measured. `--show` refuses an `audit-v2` document and names `6683241`,
+the last harness commit that renders it.
+
+What the v2 session got wrong, against the per-call usage of production
+analysis and review tasks (where three quarters of audit time goes):
+
+- It resent 2.4 to 3.8 times the input of a real task, at a depth near
+  168k where real tasks end near 80k.
+- It decoded 3 to 5 times too little: about 5k tokens per session against
+  16k to 27k. The model's own turns were discarded and replaced by a
+  scripted note, so a model's verbosity and thinking never cost context.
+  Input outweighed output about 340 to 1; real tasks run 26 to 28 to 1.
+- Its rates therefore tracked prefill more than decode. On an A100 host
+  the v4 ranking differs from the v2 one: one MoE model moves from fourth
+  to first, most others measure a quarter to a half of their v2 rate, and
+  dense models fall furthest, since they decode the most slowly and write
+  the most.
+- One incomplete session took a whole stream count out of publication. At
+  natural lengths about one session in eight fails on many models, so
+  five of fourteen profiles on that host had no result under that rule.
+
+What changed:
+
+- The session (see "Agent session"): a 52k opening, 20k of it shared,
+  10 files of 2k evidence with two findings each, a working-note and
+  report contract, the model's turns resent with their reasoning, the
+  report written unprompted after the last file, every call under a
+  client's cap of a quarter of the context. A capped call makes its
+  session incomplete.
+- Each batch drains a queue of at least four sessions.
+- Sessions/hour counts completed sessions only, and a stream count
+  qualifies, climbs and publishes when at least 3/4 of its sessions
+  completed.
+- Admission reserves one configured context of KV per stream.
+- Removed: the scripted note and report request, the session's use of the
+  conversation settings (`AUDIT_BENCH_CONV_*` now shape the conversation
+  only), and the row's `optimal_streams_source`, since every v4 document
+  stores its operating point. The conversation profile is unchanged.
+
+The shape is the wall-time-weighted p75 of production tasks: openings of
+41.5k at p50 and 51.9k at p75, final depths of 68.7k and 79.4k, 7 and 10
+model calls. A v4 session takes about 0.7 million input tokens, 64k to
+87k of them uncached, and 13k to 40k generated tokens for most models,
+against a real task's 0.45 to 0.70 million, 49k to 66k, and 16k
+to 27k.
