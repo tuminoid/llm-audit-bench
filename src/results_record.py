@@ -3,8 +3,9 @@
 A consumer keeps one directory of result records: `<slug>.json` is the one
 source of one machine's results, one record per profile, a session part and
 a capability part, each the harnesses' own row projection (`--show FILE
---format row`) of a retained document, plus hand-set fields an import never
-touches. `<slug>.md` is hand-written prose with the tables rendered between
+--format row`) of a retained document with the engine version its model
+identity states (`runtime_version`, null when it states none), plus hand-set
+fields an import never touches. `<slug>.md` is hand-written prose with the tables rendered between
 `<!-- results:NAME -->` markers, NAME one of the tables `TABLES` renders:
 the rule-made usage picks, the audit ranking, the interactive profiles and
 the capability results, each narrow, with its long columns in collapsed
@@ -69,12 +70,19 @@ def project(file: str) -> tuple[str, dict]:
     """
     errors = []
     for part, module in PARTS.values():
-        done = subprocess.run([sys.executable, "-m", module, "--show", file, "--format", "row"],
-                              capture_output=True, text=True)
+        show = [sys.executable, "-m", module, "--show", file, "--format"]
+        done = subprocess.run([*show, "row"], capture_output=True, text=True)
         if not done.returncode:
-            return part, json.loads(done.stdout)
+            document = json.loads(subprocess.check_output([*show, "json"], text=True))
+            return part, {**json.loads(done.stdout), "runtime_version": runtime_version(document)}
         errors.append(done.stderr.strip() or f"{module} --show failed")
     sys.exit("\n".join(errors))
+
+
+def runtime_version(document: dict) -> str | None:
+    """The engine version the adapter states in the document's model identity."""
+    identity = document.get("identity") or document.get("metadata", {}).get("model_identity")
+    return (identity or {}).get("runtime_version")
 
 
 def runtime_of(names: dict, reported: str) -> str:
@@ -220,6 +228,13 @@ def label(names: dict, key: str) -> str:
     return names[runtime]["label"]
 
 
+def engine(names: dict, key: str, row: dict | None) -> str:
+    """The runtime's label with the version the row ran on, a commit cut short."""
+    version = re.sub(r"\b([0-9a-f]{7})[0-9a-f]{33}\b", r"\1",
+                     (row or {}).get("runtime_version") or "")
+    return f"{label(names, key)} {version}".rstrip()
+
+
 def name(key: str) -> str:
     return f"`{key.split('/', 1)[1]}`"
 
@@ -284,7 +299,7 @@ def audit_table(names: dict, profiles: dict) -> list[str]:
         tie = previous is not None and bounds[1] >= previous[0]
         rank = rank if tie else index
         previous = bounds
-        rows.append([f"={rank}" if tie else str(rank), name(key), label(names, key),
+        rows.append([f"={rank}" if tie else str(rank), name(key), engine(names, key, session),
                      profiles[key]["tier"], operating_point(session),
                      range_text(session, session["optimal_streams"]),
                      at_1x(session, "sessions_per_hour", 2), score(capability), measured(session)])
@@ -294,7 +309,7 @@ def audit_table(names: dict, profiles: dict) -> list[str]:
     if rest:
         lines += ["", "Not ranked:", ""] + table(
             ["Profile", "Runtime", "Sessions/h", "Why"],
-            [[name(key), label(names, key),
+            [[name(key), engine(names, key, profiles[key].get("session")),
               operating_point(profiles[key]["session"]) if profiles[key].get("session") else "--",
               why_not_ranked(profiles[key])] for key in rest])
     return lines + session_details(names, order + rest, profiles) + notes(order + rest, profiles)
@@ -303,7 +318,7 @@ def audit_table(names: dict, profiles: dict) -> list[str]:
 def interactive_table(names: dict, profiles: dict) -> list[str]:
     keys = sorted(key for key, record in profiles.items()
                   if record["role"] == "interactive" and record.get("session"))
-    rows = [[name(key), label(names, key), profiles[key]["tier"],
+    rows = [[name(key), engine(names, key, profiles[key]["session"]), profiles[key]["tier"],
              streams_text(profiles[key]["session"]["streams"], "sessions_per_hour", 2),
              measured(profiles[key]["session"])] for key in keys]
     return (table(["Profile", "Runtime", "Tier", "Sessions/h by streams", "Measured"], rows)
@@ -412,7 +427,7 @@ def capability_table(names: dict, profiles: dict) -> list[str]:
     keys = sorted((key for key, record in profiles.items() if record.get("capability")),
                   key=lambda key: (profiles[key]["role"] != "audit",
                                    not ranked(profiles[key]), key))
-    rows = [[label(names, key), name(key), compatibility(profiles[key]["capability"]),
+    rows = [[engine(names, key, profiles[key]["capability"]), name(key), compatibility(profiles[key]["capability"]),
              clean(profiles[key]["capability"]), exceptions(profiles[key]["capability"]),
              aptitude(profiles[key])] for key in keys]
     evidence = [[name(key), "yes" if profiles[key]["campaign"] else "no",
