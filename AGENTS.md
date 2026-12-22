@@ -41,7 +41,7 @@ Both modes impose hard rules:
   a defect.
 - Each module stays self-contained: `audit_bench.py` and
   `capability_check.py` do not import each other, and `results_record.py`
-  reaches them only through their `--show FILE --format row` CLI.
+  reaches them only through their `--show FILE` CLI.
 
 ## Where logic lives
 

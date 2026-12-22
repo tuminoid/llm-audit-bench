@@ -110,6 +110,26 @@ class ResultsRecordTest(unittest.TestCase):
         self.assertIn("| `model-a` | yes |", text)
         self.assertIn("<details>", text)
 
+    def test_a_row_shows_the_engine_version_it_ran_on(self):
+        version = "3ac9b79bea2dbd8375c47ddf347fe35535197038"
+        self.run_import("session", {**session(), "runtime_version": "0.40.19"})
+        profiles, _ = self.run_import("capability", {**capability(), "runtime_version": f"{version}-2"})
+        profiles["ollama/model-a"].update(role="audit", tier="MoE", engine="llama.cpp",
+                                          campaign=True)
+        results_record.save(self.here, "hw", {"profiles": profiles})
+        text = results_record.pages(self.here)[self.here / "hw.md"]
+        self.assertIn("| 1 | `model-a` | Ollama 0.40.19 |", text)
+        self.assertIn("| Ollama 3ac9b79-2 | `model-a` |", text)
+
+    def test_the_engine_version_comes_from_either_harness_identity(self):
+        identity = {"runtime_version": "1.8.0"}
+        for document, expected in (({"identity": identity}, "1.8.0"),
+                                   ({"metadata": {"model_identity": identity}}, "1.8.0"),
+                                   ({"metadata": {"model_identity": {}}}, None),
+                                   ({"identity": None}, None)):
+            with self.subTest(document=document):
+                self.assertEqual(results_record.runtime_version(document), expected)
+
     def test_render_refuses_unset_hand_fields_and_a_directory_without_pages(self):
         self.run_import("session", session())
         with self.assertRaises(SystemExit):
