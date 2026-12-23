@@ -1224,6 +1224,8 @@ class CliMainTest(unittest.TestCase):
                     with contextlib.redirect_stdout(io.StringIO()):
                         main(["--base-url", "http://127.0.0.1:9",
                               "--model", "m"])
+                gone = pathlib.Path(directory) / "gone.json"
+                gone.symlink_to(pathlib.Path(directory) / "absent")
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
                     code = main(["--list"])

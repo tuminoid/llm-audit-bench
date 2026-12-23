@@ -1659,6 +1659,7 @@ class CliMainTest(unittest.TestCase):
                 (campaign / "probe.json").write_text(
                     '{"probe": 1}', encoding="utf-8"
                 )
+                (campaign / "gone.json").symlink_to(campaign / "absent")
                 archived = campaign / "archived.json"
                 archived.write_text(
                     json.dumps(
