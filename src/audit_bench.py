@@ -2263,8 +2263,9 @@ def _list_documents() -> int:
     is counted, never dressed up as a result.
     """
     directory = _output_dir()
+    # is_file() leaves out a link whose target is gone.
     paths = sorted(
-        directory.rglob("*.json") if directory.is_dir() else [],
+        (path for path in directory.rglob("*.json") if path.is_file()),
         key=lambda path: path.stat().st_mtime,
         reverse=True,
     )
