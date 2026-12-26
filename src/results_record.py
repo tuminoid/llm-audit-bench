@@ -131,12 +131,6 @@ def ordered(streams: dict) -> list[tuple[str, dict]]:
     return sorted(streams.items(), key=lambda item: int(item[0]))
 
 
-def streams_text(streams: dict, field: str, places: int, skip=None) -> str:
-    cells = [f"{count}x {number(section[field], places)}"
-             for count, section in ordered(streams) if count != skip]
-    return ", ".join(cells) or "--"
-
-
 def at_1x(session: dict, field: str, places: int) -> str:
     section = session["streams"].get("1")
     return number(section[field], places) if section else "--"
@@ -287,24 +281,33 @@ def session_details(names: dict, keys: list[str], profiles: dict) -> list[str]:
             + details("Session JSON per row", table(["Profile", "Session JSON"], evidence)))
 
 
+RESULT_HEADERS = ["Profile", "Runtime", "Tier", "Sessions/h", "Range", "1x",
+                  "Vuln score [95% CI]", "Measured"]
+
+
+def result_cells(names: dict, key: str, record: dict) -> list[str]:
+    """One profile's RESULT_HEADERS cells, the same in the audit and interactive tables."""
+    session = record["session"]
+    return [name(key), engine(names, key, session), record["tier"], operating_point(session),
+            range_text(session, session["optimal_streams"]),
+            at_1x(session, "sessions_per_hour", 2), score(record.get("capability")),
+            measured(session)]
+
+
 def audit_table(names: dict, profiles: dict) -> list[str]:
     keys = [key for key, record in profiles.items() if record["role"] == "audit"]
     order = sorted((key for key in keys if ranked(profiles[key])),
                    key=lambda key: (-best(profiles[key]["session"]), key))
     rows, rank, previous = [], 0, None
     for index, key in enumerate(order, 1):
-        session, capability = profiles[key]["session"], profiles[key].get("capability")
+        session = profiles[key]["session"]
         bounds = spread(session, session["optimal_streams"])
         # A row whose measured range reaches the one above it ties with it.
         tie = previous is not None and bounds[1] >= previous[0]
         rank = rank if tie else index
         previous = bounds
-        rows.append([f"={rank}" if tie else str(rank), name(key), engine(names, key, session),
-                     profiles[key]["tier"], operating_point(session),
-                     range_text(session, session["optimal_streams"]),
-                     at_1x(session, "sessions_per_hour", 2), score(capability), measured(session)])
-    lines = table(["#", "Profile", "Runtime", "Tier", "Sessions/h", "Range", "1x",
-                   "Vuln score [95% CI]", "Measured"], rows)
+        rows.append([f"={rank}" if tie else str(rank), *result_cells(names, key, profiles[key])])
+    lines = table(["#", *RESULT_HEADERS], rows)
     rest = sorted(key for key in keys if not ranked(profiles[key]))
     if rest:
         lines += ["", "Not ranked:", ""] + table(
@@ -318,10 +321,8 @@ def audit_table(names: dict, profiles: dict) -> list[str]:
 def interactive_table(names: dict, profiles: dict) -> list[str]:
     keys = sorted(key for key, record in profiles.items()
                   if record["role"] == "interactive" and record.get("session"))
-    rows = [[name(key), engine(names, key, profiles[key]["session"]), profiles[key]["tier"],
-             streams_text(profiles[key]["session"]["streams"], "sessions_per_hour", 2),
-             measured(profiles[key]["session"])] for key in keys]
-    return (table(["Profile", "Runtime", "Tier", "Sessions/h by streams", "Measured"], rows)
+    rows = [result_cells(names, key, profiles[key]) for key in keys]
+    return (table(RESULT_HEADERS, rows)
             + session_details(names, keys, profiles) + notes(keys, profiles))
 
 

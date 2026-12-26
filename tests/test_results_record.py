@@ -198,6 +198,17 @@ class RenderTest(unittest.TestCase):
         self.assertIn("| `a` | Ollama | 20.00 @1x | Capability Check failed (clean_rate) |",
                       lines)
 
+    def test_an_interactive_row_shows_the_audit_columns_unranked(self):
+        good = {**ranked_entry(10.0, 9.0, 11.0, rate_1x=6.0, optimal=4), "role": "interactive"}
+        failed = {**ranked_entry(20.0, 19.0, 21.0), "role": "interactive",
+                  "capability": {**capability(), "status": "failed"}}
+        lines = results_record.interactive_table(RUNTIMES, {"ollama/a": good, "ollama/b": failed})
+        self.assertEqual(lines[0], "| Profile | Runtime | Tier | Sessions/h | Range | 1x | "
+                                   "Vuln score [95% CI] | Measured |")
+        self.assertEqual(lines[2], "| `a` | Ollama | MoE | 10.00 @4x | 9.00-11.00 | 6.00 | "
+                                   "+0.50 [+0.20, +0.80] | -- |")
+        self.assertIn("| 20.00 @1x | 19.00-21.00 | 20.00 | not scored |", lines[3])
+
     def test_picks_follow_rate_range_and_score(self):
         profiles = {"ollama/fast": ranked_entry(30.0, 29.0, 31.0, vuln=0.3, rate_1x=12.0,
                                                 optimal=4),
