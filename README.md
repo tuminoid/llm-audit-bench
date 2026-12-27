@@ -10,7 +10,7 @@ workloads. Two instruments, one target: any OpenAI-compatible endpoint.
   decode rates as the context grows --
   plus a model-driven conversation profile for usability. Spec:
   [docs/PROTOCOL.md](docs/PROTOCOL.md).
-- **Capability Check v3** (`capability-check`) is the pass/fail
+- **Capability Check v4** (`capability-check`) is the pass/fail
   compatibility gate for an engine and model combination: streaming
   reasoning, the features its model config declares (thinking-disabled
   control, tool calls in non-streaming and streaming modes, tool round

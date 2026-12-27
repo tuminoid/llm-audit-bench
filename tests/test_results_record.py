@@ -28,7 +28,7 @@ def session(runtime="ollama", tag="model-a", identity="a", artifact="s1.json"):
 
 def capability(runtime="ollama", tag="model-a", identity="a", artifact="c1.json"):
     return {"runtime": runtime, "tag": tag, "model_identity": identity, "artifact": artifact,
-            "status": "passed", "failed_checks": [], "halted": False,
+            "protocol": "capability-v4", "status": "passed", "failed_checks": [], "halted": False,
             "identity_check": "passed", "reasoning": "passed", "features": {},
             "unaided_document": None, "schema_enforcement": "advisory", "clean_rate": None,
             "audit_aptitude": {"scored": False}}
@@ -219,6 +219,15 @@ class RenderTest(unittest.TestCase):
         self.assertIn("range: `near` (Ollama)", text)
         self.assertIn("fastest:** `near` (Ollama), 29.50", text)
         self.assertIn("score:** `good` (Ollama), +0.80", text)
+
+    def test_a_score_of_an_older_protocol_is_never_shown_or_picked(self):
+        old = ranked_entry(8.0, 7.0, 9.0, vuln=0.8)
+        old["capability"]["protocol"] = "capability-v3"
+        profiles = {"ollama/old": old, "ollama/new": ranked_entry(5.0, 4.0, 6.0, vuln=0.3)}
+        self.assertTrue(results_record.ranked(old))
+        self.assertEqual(results_record.score(old["capability"]), "re-measure")
+        text = " ".join(results_record.picks(RUNTIMES, profiles))
+        self.assertIn("score:** `new` (Ollama), +0.30", text)
 
     def test_exceptions_name_only_what_is_not_a_plain_pass(self):
         plain = {**capability(), "features": {"json_schema": "supported"}}

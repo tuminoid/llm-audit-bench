@@ -39,9 +39,10 @@ HAND = ("role", "tier", "engine", "campaign", "note")
 ROLES = ("audit", "interactive")
 
 # Retained document protocol: record part and the harness module projecting it.
-# A row of any other protocol stays in its record but never ranks.
+# A session of any other protocol stays in its record but never ranks; a
+# capability row of one keeps its verdict, and its score is never shown.
 PARTS = {"audit-v4": ("session", "audit_bench"),
-         "capability-v3": ("capability", "capability_check")}
+         "capability-v4": ("capability", "capability_check")}
 
 MARKER = re.compile(r"(<!-- results:(\w+) -->\n).*?(<!-- /results:\2 -->)", re.S)
 
@@ -188,7 +189,8 @@ def ranked(record: dict) -> bool:
 
 
 def scored(capability: dict | None) -> bool:
-    return bool(capability and capability["audit_aptitude"].get("scored"))
+    return bool(capability and capability["protocol"] in PARTS
+                and capability["audit_aptitude"].get("scored"))
 
 
 def score(capability: dict | None) -> str:
@@ -197,6 +199,8 @@ def score(capability: dict | None) -> str:
     aptitude = capability["audit_aptitude"]
     if not aptitude.get("scored"):
         return "not scored"
+    if capability["protocol"] not in PARTS:
+        return "re-measure"
     low, high = aptitude["interval"]
     return f"{aptitude['vuln_score']:+.2f} [{low:+.2f}, {high:+.2f}]"
 

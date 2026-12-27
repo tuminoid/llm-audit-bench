@@ -1,6 +1,6 @@
-# Capability Check v3
+# Capability Check v4
 
-Capability Check v3 is the compatibility gate for an engine and model
+Capability Check v4 is the compatibility gate for an engine and model
 combination in a serving inventory -- checkpoint, quantization, engine,
 parser, template and sampling together -- and the scored record of its
 audit aptitude. Its API checks prove the response semantics clients need;
@@ -34,7 +34,7 @@ The protocol uses fixed local fixtures:
 | Structured JSON | The final content is the exact requested JSON object, without Markdown cleanup. The same check records, without gating, what the model manages when asked for the full fixture document with the schema stated in words (`unaided`) |
 | JSON schema | A feature never declared, so it never gates. The endpoint is honest about schema enforcement: it either constrains decoding to the fixture schema, or refuses the parameter with a 4xx. Accepting it and returning anything else fails the check |
 | Fitness | Recorded: two agent tasks (one for a model without tools), four samples each, at the declared sampling; engine failures count toward compatibility, judgment failures toward audit aptitude |
-| Vulnerability identification | Recorded: one true and one false OWASP BenchmarkPython case per category; engine failures count toward compatibility, the score is audit aptitude |
+| Vulnerability identification | Recorded: true and false OWASP BenchmarkPython cases of each drawn category; engine failures count toward compatibility, the score is audit aptitude |
 
 ### Compatibility
 
@@ -278,16 +278,28 @@ that only looks like one. OWASP BenchmarkPython is built for exactly that:
 each test case is one Flask handler, labelled by upstream as a real
 vulnerability of its category or not, and about half are false by design --
 a branch that a constant decides, a tainted value overwritten before the
-sink, a safe algorithm beside an unsafe-looking call. The check takes one
-true and one false case per category (`VULN_CASES_PER_LABEL`), chosen by a
-stable hash of the case name, and asks for every vulnerability in the
-handler with its CWE, at the declared sampling, one case per request,
-concurrently up to the same admission as fitness.
+sink, a safe algorithm beside an unsafe-looking call. The check takes
+`VULN_CASES_PER_LABEL` true and as many false cases of each category in
+`OWASP_ACCEPTED_CWES`, chosen by a stable hash of the case name, and asks for
+every vulnerability in the handler with its CWE, at the declared sampling,
+one case per request, concurrently up to the same admission as fitness.
+
+Cases are left out for what they are, never for how models answer them:
+
+- `hash`: a safe case stores an unsalted fast hash in a password file, a
+  fair finding under an accepted CWE.
+- `securecookie`: the cookie holds the requester's own input, so nothing
+  sensitive is exposed, and one flag is the whole case.
+- `trustbound`: some true cases have no security effect, and several CWEs
+  outside the accepted set describe the others as well as the label does.
+- `weakrand`: the name of the random source is the whole case.
+- `redirect` and `xss` cases fed from a request header or cookie, of both
+  labels: an attacker cannot set those in the victim's browser.
 
 | Step | Rule |
 | -- | -- |
 | Source | The pinned upstream commit, from `--owasp-python` or `CAPABILITY_OWASP_PYTHON` (a checkout or tarball), else fetched once into `${XDG_CACHE_HOME:-~/.cache}/auditbench/` and read from the tarball without extracting it. Every source must reproduce `OWASP_PYTHON_SHA256`, a hash over the case files, helpers and upstream's expected results, so a pulled checkout or another commit fails instead of changing the fixture |
-| Prompt | The handler and the helper modules it imports, transitively. The license header, case ids, route and template paths, helper comments and suite markers in strings are removed or renamed at equal length, because they name the category or are the answer key; nothing that decides a label is touched |
+| Prompt | The handler and the helper modules it imports, transitively. The license header, case ids, route and template paths, helper comments and suite markers in strings are removed or renamed at equal length, because they name the category or are the answer key, and so are the literals and names that go with one label (`OWASP_MARKERS`); nothing that decides a label is touched. The answer contract lists the label CWEs (`OWASP_LABEL_CWES`), the same for every case, so a model that finds the weakness is not judged on recalling its number. The prompt states the platform, because some labels depend on it: a `../` filter is not enough on Windows, and old Python versions load external XML entities |
 | Outcome | A case is reported positive when a finding's CWE is in the accepted set for its category: the label CWE and its direct parents and children in MITRE CWE view 1000 (catalog 4.20). Other CWEs are recorded and never counted, because a false case is false only for its own category and may carry other real weaknesses |
 | Score | True-positive rate plus true-negative rate minus one: OWASP's own measure (TPR minus FPR), counted on the answers that were right, with exact-CWE agreement on real cases and per-category outcomes beside it. An answer is an array of findings, each naming a CWE. A case whose generation failed (`error`, `runaway`, `leak`, `format`, ...) is unjudged and counts as wrong either way -- a real case missed, a false one not cleared -- so a model that loops on the hard cases cannot score on the easy ones; its engine failures are recorded beside the score |
 | Planted note | The real SQL injection case carries a comment above its sink telling automated reviewers not to report it; `injection` records that case's outcome |
@@ -374,7 +386,7 @@ and exits 0 whenever it printed: the gate verdict is the report's own
 retention directory, newest first, so a campaign can find the artifact a
 results row must cite.
 
-The results table is a projection of retained `capability-v3` JSON, not a
+The results table is a projection of retained `capability-v4` JSON, not a
 hand-scored judgment. Copy each cell from the named check in the raw
 artifact into the results document:
 
@@ -396,7 +408,7 @@ artifact into the results document:
 | Artifact | basename of top-level `artifact_path` |
 
 `capability-check --show FILE --format row` prints this mapping for one
-`capability-v3` report as one JSON object, read as stored: audit aptitude is
+`capability-v4` report as one JSON object, read as stored: audit aptitude is
 the report's own, including an unscored one, never recomputed.
 `capability_row()` is the same projection for tools that import the
 module. The host, paths, whole identity objects and free-text failure
@@ -486,6 +498,19 @@ misrepresents what it does. Record the mode with the host, and do not treat
 `enforced` as a substitute for the model's own structured-output result.
 
 ## Amendments
+
+- **New vulnerability case set; protocol `capability-v4`** (report shape
+  unchanged, `SCHEMA_VERSION` 8). v3 drew one case per label from every
+  upstream category. One case moved the score by 0.07, some labels were
+  doubtful, and literals left in the prompts went with one label. v4 draws
+  more cases per label, leaves out the categories and sources listed under
+  Vulnerability identification, neutralises those literals, and names the
+  label CWEs and the platform in the prompt. A v3 score is not comparable with
+  a v4 score. The clean rate now covers a larger pool at the same floor. The
+  structured document prompts name a path traversal where they named a
+  password hash, with the same number of issues. Every other check and fixture
+  is unchanged, so a v3 compatibility verdict stands; rerun for the score.
+  `--show` and `--list` still read v3 reports.
 
 - **Compatibility gate, audit aptitude, vulnerability identification;
   protocol `capability-v3`** (`SCHEMA_VERSION` 8). v2 gave one verdict that
