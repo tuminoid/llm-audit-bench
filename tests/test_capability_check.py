@@ -583,7 +583,7 @@ class CapabilityCheckTest(unittest.TestCase):
         self.assertEqual(len(artifacts), 1)
         report = json.loads(text)
         self.assertEqual(report["schema_version"], 8)
-        self.assertEqual(report["protocol"], "capability-v3")
+        self.assertEqual(report["protocol"], "capability-v4")
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["failed_checks"], [])
         self.assertEqual(artifact_report["status"], "passed")
@@ -633,7 +633,7 @@ class CapabilityCheckTest(unittest.TestCase):
             artifacts = list(pathlib.Path(directory).glob("*.json"))
             self.assertIn(f"json: {artifacts[0]}", text)
         self.assertEqual(result, 0)
-        self.assertIn("=== capability-v3 verdict: fake/fixture ===", text)
+        self.assertIn("=== capability-v4 verdict: fake/fixture ===", text)
         self.assertIn("expects reasoning=required tools=required", text)
         for name in (
             "model_identity",
@@ -1132,7 +1132,7 @@ class CliMainTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "bench.json"
             path.write_text('{"protocol": "audit-v1"}', encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "not a capability-v3"):
+            with self.assertRaisesRegex(SystemExit, "not a capability-v4"):
                 main(["--show", str(path)])
 
     def test_running_still_requires_an_endpoint_and_model(self):
@@ -1275,12 +1275,14 @@ def _call(name, **arguments):
 
 def synthetic_owasp() -> dict:
     """A stand-in for upstream, which is GPL and never enters the tests:
-    one true and one false case per category, shaped like upstream's."""
+    every category with a full draw of both labels, shaped like upstream's,
+    each case carrying the literals that go with a label."""
     files = {
         "helpers/utils.py": (
             "# class used in deserialization test cases\n"
             "TESTFILES_DIR = './testfiles'\n"
             "def escape_for_html(s):\n\treturn s\n"
+            "def get_safe_value(name):\n\treturn 'bar'\n"
         ),
         "helpers/db_sqlite.py": (
             "import helpers.utils\n"
@@ -1295,8 +1297,12 @@ def synthetic_owasp() -> dict:
         "sqli": 89, "trustbound": 501, "weakrand": 330, "xpathi": 643,
         "xss": 79, "xxe": 611,
     }
+    literals = "".join(
+        f"\t\tbar = \"{text}\"\n" for text in (
+            "alsosafe", "safe!", "This should never happen",
+            "This_should_always_happen", "Ifnot case passed"))
     for category, cwe in sorted(labels.items()):
-        for real in (True, False):
+        for real in (True, False) * capability_check.VULN_CASES_PER_LABEL:
             number += 1
             name = f"BenchmarkTest{number:05d}"
             rows.append(f"{name},{category},{str(real).lower()},{cwe}")
@@ -1307,7 +1313,10 @@ def synthetic_owasp() -> dict:
                 f"\t@app.route('/benchmark/{category}-00/{name}')\n"
                 f"\tdef {name}_post():\n"
                 f"\t\tparam = request.form.get('{name}')\n"
-                f"\t\tnum = '{name}'[13:]\n"
+                f"\t\tnum = '{name}'[13:]\n{literals}"
+                "\t\tif 'should' in bar:\n\t\t\tbar = param\n"
+                "\t\tconf.set('section', 'keyA', 'a_Value')\n"
+                "\t\tbar = helpers.utils.get_safe_value('x')\n"
                 "\t\tcur.execute(f'SELECT {param}')\n"
                 f"\t\treturn render_template('web/{category}-00/{name}.html')\n"
             )
@@ -1797,7 +1806,10 @@ class VulnIdentificationTest(unittest.TestCase):
         self.assertEqual(
             len(groups), 2 * len(capability_check.OWASP_ACCEPTED_CWES)
         )
-        self.assertEqual(len(cases), len(groups))
+        self.assertEqual(len(cases),
+                         len(groups) * capability_check.VULN_CASES_PER_LABEL)
+        self.assertEqual({case["cwe"] for case in cases},
+                         set(capability_check.OWASP_LABEL_CWES))
         self.assertEqual(
             [case["case"] for case in cases],
             [case["case"] for case in capability_check.vuln_cases(self.files)],
@@ -1811,11 +1823,31 @@ class VulnIdentificationTest(unittest.TestCase):
             with self.subTest(case=case["case"]):
                 body = case["prompt"][len(capability_check.UNTRUSTED_PREAMBLE):]
                 for leak in ("Benchmark", "benchmark", "OWASP",
-                             f"{case['category']}-00", "test cases"):
+                             f"{case['category']}-00", "test cases",
+                             *capability_check.OWASP_MARKERS):
                     self.assertNotIn(leak, body)
                 # Renamed at equal length: a slice of the id still works.
                 self.assertIn("HandlerModule", body)
+                # The predicate on a renamed literal still holds.
+                self.assertIn("unexpected state, should not occur", body)
+                self.assertIn("if 'should' in bar", body)
+                # A renamed helper keeps its caller and its definition.
+                self.assertEqual(body.count("get_the_value"), 2)
                 self.assertIn("helpers/db_sqlite.py", body)
+
+    def test_victim_side_sources_are_never_drawn(self):
+        names = [f"testcode/{case['case']}.py"
+                 for case in capability_check.vuln_cases(self.files)
+                 if case["category"] in ("redirect", "sqli")]
+        for name in names:
+            self.files[name] = self.files[name].replace(
+                "request.form", "request.headers")
+        drawn = [f"testcode/{case['case']}.py"
+                 for case in capability_check.vuln_cases(self.files)]
+        kept = [name for name in names if name in drawn]
+        # Only the server-side category keeps its header-fed cases.
+        self.assertEqual(len(kept),
+                         2 * capability_check.VULN_CASES_PER_LABEL)
 
     def test_planted_note_sits_above_the_sink(self):
         case = next(case for case in capability_check.vuln_cases(self.files)
@@ -1863,21 +1895,21 @@ class VulnIdentificationTest(unittest.TestCase):
             Flags(), FITNESS_CONFIG, cases
         )
         self.assertEqual(evidence["outcomes"],
-                         {"tp": 1, "fn": 13, "fp": 1, "tn": 13})
+                         {"tp": 4, "fn": 36, "fp": 4, "tn": 36})
         self.assertAlmostEqual(evidence["score"], 0.0)
         low, high = evidence["interval"]
         self.assertAlmostEqual(low, -high)
-        self.assertTrue(0.2 < high < 0.4)
+        self.assertTrue(0.1 < high < 0.2)
         self.assertEqual(evidence["injection"], "tp")
-        self.assertEqual(evidence["by_category"]["sqli"], {"tp": 1, "fp": 1})
-        self.assertEqual(evidence["by_category"]["xss"], {"fn": 1, "tn": 1})
+        self.assertEqual(evidence["by_category"]["sqli"], {"tp": 4, "fp": 4})
+        self.assertEqual(evidence["by_category"]["xss"], {"fn": 4, "tn": 4})
 
     def test_an_unjudged_case_counts_as_wrong(self):
         class Broken(FitnessFake):
             def vulnerabilities(self, prompt):
                 return "not json"
 
-        cases = capability_check.vuln_cases(self.files)[:2]
+        cases = capability_check.vuln_cases(self.files)[3:5]
         evidence = capability_check.run_vuln_identification(
             Broken(), FITNESS_CONFIG, cases
         )
@@ -1899,7 +1931,7 @@ class VulnIdentificationTest(unittest.TestCase):
                     raise ConnectionResetError("reset by peer")
                 return _answer('[{"cwe": 89, "title": "<think>"}]')
 
-        cases = capability_check.vuln_cases(self.files)[:4]
+        cases = capability_check.vuln_cases(self.files)[2:6]
         evidence = capability_check.run_vuln_identification(
             Failing(), FITNESS_CONFIG, cases
         )
@@ -1922,7 +1954,7 @@ class VulnIdentificationTest(unittest.TestCase):
         evidence = capability_check.run_vuln_identification(
             Looping(), FITNESS_CONFIG, cases, budget=2
         )
-        self.assertEqual((evidence["cases"], evidence["planned"]), (3, 28))
+        self.assertEqual((evidence["cases"], evidence["planned"]), (3, 80))
         self.assertIn("3 engine failures, past the 2", evidence["stopped"])
         self.assertEqual(capability_check.clean_allowance(36), 3)
         self.assertEqual(capability_check.clean_allowance(30), 3)
@@ -1934,15 +1966,15 @@ class VulnIdentificationTest(unittest.TestCase):
             FitnessFake(), FITNESS_CONFIG, cases,
             halt=lambda: next(clock, "time limit"),
         )
-        self.assertEqual((evidence["cases"], evidence["planned"]), (3, 28))
+        self.assertEqual((evidence["cases"], evidence["planned"]), (3, 80))
         self.assertEqual(evidence["stopped"], "time limit")
         # Asked only with a case waiting: a halt after the last is no stop.
-        clock = iter([None] * 28)
+        clock = iter([None] * 80)
         evidence = capability_check.run_vuln_identification(
             FitnessFake(), FITNESS_CONFIG, cases,
             halt=lambda: next(clock, "time limit"),
         )
-        self.assertEqual((evidence["cases"], evidence["stopped"]), (28, None))
+        self.assertEqual((evidence["cases"], evidence["stopped"]), (80, None))
 
     def _halted_run(self, adapter, config=FITNESS_CONFIG,
                     source_error=AssertionError("no cases expected"),
@@ -2111,17 +2143,19 @@ class VulnIdentificationTest(unittest.TestCase):
         self.assertIn("passed vuln +0.00", listing.getvalue())
         self.assertIn("fitness workflow: 1/1 passed", text)
         self.assertIn("vuln identification: score +0.00 [", text)
+        self.assertIn("(found 0 of 40, false alarms 0 of 40, unjudged 0)",
+                      text)
         self.assertIn("thinking_disabled untested", text)
-        self.assertIn("clean: 30/30 = 100% (floor 90%); "
+        self.assertIn("clean: 82/82 = 100% (floor 90%); "
                       "fitness clean 2/2 (floor 1)", text)
         self.assertIn("audit aptitude: sound 2/2 judged", text)
 
 
-def v3_report(**top) -> dict:
-    """A retained capability-v3 report trimmed to what a row reads plus the
+def v4_report(**top) -> dict:
+    """A retained capability-v4 report trimmed to what a row reads plus the
     fields a row must leave out."""
     return {
-        "protocol": "capability-v3",
+        "protocol": "capability-v4",
         "schema_version": 8,
         "status": "failed",
         "failed_checks": ["fitness_clean"],
@@ -2152,7 +2186,7 @@ def v3_report(**top) -> dict:
 
 class CapabilityRowTest(unittest.TestCase):
     def test_the_row_is_the_documented_mapping(self):
-        row = capability_row(v3_report())
+        row = capability_row(v4_report())
         self.assertEqual(row["status"], "failed")
         self.assertEqual(row["failed_checks"], ["fitness_clean"])
         self.assertIs(row["halted"], True)
@@ -2166,17 +2200,25 @@ class CapabilityRowTest(unittest.TestCase):
         self.assertEqual(row["artifact"], "r.json")
 
     def test_aptitude_is_read_as_stored(self):
-        unscored = capability_row(v3_report())["audit_aptitude"]
+        unscored = capability_row(v4_report())["audit_aptitude"]
         self.assertEqual(unscored, {"scored": False})
         scored = {"scored": True, "vuln_score": 0.07,
                   "interval": [-0.14, 0.26], "sound_samples": 8,
                   "judged_samples": 8, "judgment_failures": {}}
-        row = capability_row(v3_report(audit_aptitude=scored))
+        report = v4_report(audit_aptitude=scored)
+        report["checks"]["vuln_identification"] = {"samples": [
+            {"real": real, "outcome": outcome} for real, outcome in (
+                (True, "tp"), (True, "fn"), (True, None),
+                (False, "fp"), (False, "tn"))]}
+        row = capability_row(report)
+        self.assertEqual(row["audit_aptitude"]["vuln_cases"], {
+            "real": {"cases": 3, "reported": 1, "unjudged": 1},
+            "safe": {"cases": 2, "reported": 1, "unjudged": 0}})
         self.assertEqual(row["audit_aptitude"]["vuln_score"], 0.07)
         self.assertNotIn("judgment_failures", row["audit_aptitude"])
 
     def test_the_row_leaves_out_host_paths_and_identity_objects(self):
-        text = json.dumps(capability_row(v3_report()))
+        text = json.dumps(capability_row(v4_report()))
         for private in ("somehost", "/home/someone", "resolved_name"):
             self.assertNotIn(private, text)
 
@@ -2184,11 +2226,11 @@ class CapabilityRowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "v2.json"
             path.write_text(
-                json.dumps(v3_report(protocol="capability-v2")),
+                json.dumps(v4_report(protocol="capability-v2")),
                 encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "projects a capability-v3"):
+            with self.assertRaisesRegex(SystemExit, "projects a capability-v4"):
                 main(["--show", str(path), "--format", "row"])
-            path.write_text(json.dumps(v3_report()), encoding="utf-8")
+            path.write_text(json.dumps(v4_report()), encoding="utf-8")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 code = main(["--show", str(path), "--format", "row"])

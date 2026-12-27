@@ -1,6 +1,6 @@
 [project]
 name = "llm-audit-bench"
-version = "4.0.0"
+version = "4.1.0"
 description = "AuditBench v4 serving benchmark and Capability Check v3 model gate for OpenAI-compatible LLM endpoints"
 readme = "README.md"
 license = "Apache-2.0"
