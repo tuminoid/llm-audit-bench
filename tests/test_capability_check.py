@@ -2143,6 +2143,8 @@ class VulnIdentificationTest(unittest.TestCase):
         self.assertIn("passed vuln +0.00", listing.getvalue())
         self.assertIn("fitness workflow: 1/1 passed", text)
         self.assertIn("vuln identification: score +0.00 [", text)
+        self.assertIn("(found 0 of 40, false alarms 0 of 40, unjudged 0)",
+                      text)
         self.assertIn("thinking_disabled untested", text)
         self.assertIn("clean: 82/82 = 100% (floor 90%); "
                       "fitness clean 2/2 (floor 1)", text)
@@ -2203,7 +2205,15 @@ class CapabilityRowTest(unittest.TestCase):
         scored = {"scored": True, "vuln_score": 0.07,
                   "interval": [-0.14, 0.26], "sound_samples": 8,
                   "judged_samples": 8, "judgment_failures": {}}
-        row = capability_row(v4_report(audit_aptitude=scored))
+        report = v4_report(audit_aptitude=scored)
+        report["checks"]["vuln_identification"] = {"samples": [
+            {"real": real, "outcome": outcome} for real, outcome in (
+                (True, "tp"), (True, "fn"), (True, None),
+                (False, "fp"), (False, "tn"))]}
+        row = capability_row(report)
+        self.assertEqual(row["audit_aptitude"]["vuln_cases"], {
+            "real": {"cases": 3, "reported": 1, "unjudged": 1},
+            "safe": {"cases": 2, "reported": 1, "unjudged": 0}})
         self.assertEqual(row["audit_aptitude"]["vuln_score"], 0.07)
         self.assertNotIn("judgment_failures", row["audit_aptitude"])
 

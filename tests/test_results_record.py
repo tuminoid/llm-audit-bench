@@ -176,7 +176,9 @@ def ranked_entry(rate, low, high, vuln=0.5, rate_1x=None, optimal=1):
         streams[str(optimal)] = {**streams["1"], "sessions_per_hour": rate,
                                  "sessions_per_hour_range": [low, high]}
     aptitude = {"scored": True, "vuln_score": vuln, "interval": [vuln - 0.3, vuln + 0.3],
-                "sound_samples": 8, "judged_samples": 8}
+                "sound_samples": 8, "judged_samples": 8,
+                "vuln_cases": {"real": {"cases": 40, "reported": 40, "unjudged": 0},
+                               "safe": {"cases": 40, "reported": 16, "unjudged": 3}}}
     return {**record(), "session": {**session(), "streams": streams, "optimal_streams": optimal},
             "capability": {**capability(), "audit_aptitude": aptitude}}
 
@@ -204,10 +206,12 @@ class RenderTest(unittest.TestCase):
                   "capability": {**capability(), "status": "failed"}}
         lines = results_record.interactive_table(RUNTIMES, {"ollama/a": good, "ollama/b": failed})
         self.assertEqual(lines[0], "| Profile | Runtime | Tier | Sessions/h | Range | 1x | "
-                                   "Vuln score [95% CI] | Measured |")
+                                   "Vulns found | False alarms | Vuln score [95% CI] | "
+                                   "Measured |")
         self.assertEqual(lines[2], "| `a` | Ollama | MoE | 10.00 @4x | 9.00-11.00 | 6.00 | "
+                                   "40/40 (100%) | 16/40 (40%), 3 unjudged | "
                                    "+0.50 [+0.20, +0.80] | -- |")
-        self.assertIn("| 20.00 @1x | 19.00-21.00 | 20.00 | not scored |", lines[3])
+        self.assertIn("| 20.00 @1x | 19.00-21.00 | 20.00 | -- | -- | not scored |", lines[3])
 
     def test_picks_follow_rate_range_and_score(self):
         profiles = {"ollama/fast": ranked_entry(30.0, 29.0, 31.0, vuln=0.3, rate_1x=12.0,
@@ -226,6 +230,7 @@ class RenderTest(unittest.TestCase):
         profiles = {"ollama/old": old, "ollama/new": ranked_entry(5.0, 4.0, 6.0, vuln=0.3)}
         self.assertTrue(results_record.ranked(old))
         self.assertEqual(results_record.score(old["capability"]), "re-measure")
+        self.assertEqual(results_record.flagged(old["capability"], "safe"), "--")
         text = " ".join(results_record.picks(RUNTIMES, profiles))
         self.assertIn("score:** `new` (Ollama), +0.30", text)
 

@@ -205,6 +205,17 @@ def score(capability: dict | None) -> str:
     return f"{aptitude['vuln_score']:+.2f} [{low:+.2f}, {high:+.2f}]"
 
 
+def flagged(capability: dict | None, side: str) -> str:
+    """Of one side's cases how many the model reported: the vulnerabilities
+    it found ("real") or its false alarms ("safe")."""
+    if not scored(capability):
+        return "--"
+    counts = capability["audit_aptitude"]["vuln_cases"][side]
+    share = 100 * counts["reported"] / counts["cases"]
+    return (f"{counts['reported']}/{counts['cases']} ({share:.0f}%)"
+            + (f", {counts['unjudged']} unjudged" if counts["unjudged"] else ""))
+
+
 def table(headers: list[str], rows: list[list[str]]) -> list[str]:
     align = ["--:" if header in NUMERIC else "--" for header in headers]
     return ["| " + " | ".join(row) + " |" for row in (headers, align, *rows)]
@@ -286,7 +297,7 @@ def session_details(names: dict, keys: list[str], profiles: dict) -> list[str]:
 
 
 RESULT_HEADERS = ["Profile", "Runtime", "Tier", "Sessions/h", "Range", "1x",
-                  "Vuln score [95% CI]", "Measured"]
+                  "Vulns found", "False alarms", "Vuln score [95% CI]", "Measured"]
 
 
 def result_cells(names: dict, key: str, record: dict) -> list[str]:
@@ -294,7 +305,8 @@ def result_cells(names: dict, key: str, record: dict) -> list[str]:
     session = record["session"]
     return [name(key), engine(names, key, session), record["tier"], operating_point(session),
             range_text(session, session["optimal_streams"]),
-            at_1x(session, "sessions_per_hour", 2), score(record.get("capability")),
+            at_1x(session, "sessions_per_hour", 2), flagged(record.get("capability"), "real"),
+            flagged(record.get("capability"), "safe"), score(record.get("capability")),
             measured(session)]
 
 
@@ -378,7 +390,10 @@ def picks(names: dict, profiles: dict) -> list[str]:
         top = max(graded, key=lambda key: (value(key), one(key), key))
         tied = sorted(key for key in graded if key != top and value(key) == value(top))
         items.append(f"**One agent at a time, best audit score:** {who(top)}, "
-                     f"{score(profiles[top]['capability'])}, {rate_at_1x(top)}"
+                     f"{score(profiles[top]['capability'])} with "
+                     f"{flagged(profiles[top]['capability'], 'real')} vulnerabilities found and "
+                     f"{flagged(profiles[top]['capability'], 'safe')} false alarms, "
+                     f"{rate_at_1x(top)}"
                      + (f"; same score: {', '.join(who(key) for key in tied)}" if tied else "")
                      + ".")
     return [textwrap.fill(item, 79, initial_indent="- ", subsequent_indent="  ",

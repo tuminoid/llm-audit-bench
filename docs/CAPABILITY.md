@@ -323,7 +323,9 @@ Audit aptitude is scored, never a verdict, in the report's
 
 A combination whose structured JSON is not `supported` is not scored
 (`scored` false, with the reason): every audit answer is JSON, so the score
-would measure the format rather than the audit. Floors wait for a
+would measure the format rather than the audit. The score is one number over
+two different faults, so tables show its two sides as counts beside it: the
+vulnerabilities found and the false alarms. Floors wait for a
 calibration across the fleet.
 
 ## Model expectations
@@ -403,6 +405,7 @@ artifact into the results document:
 | Schema enforced | `checks.json_schema.enforcement`, its state in `compatibility.features.json_schema`; never gates |
 | Clean samples | `compatibility.clean_samples` of `samples` (`clean_rate`); fitness `fitness_clean` of `fitness_samples` |
 | Compatibility | top-level `status` (`passed`, `failed`, `undecided`), with `failed_checks` or `halted` |
+| Vulns found, false alarms | `checks.vuln_identification.samples`: the real and the safe cases the model reported, each of all cases of that label, with the unjudged ones beside them |
 | Audit aptitude | `audit_aptitude.vuln_score` with `interval`; `sound_samples` of `judged_samples` |
 | Model identity | Ollama manifest `identity.digest`, or Hugging Face `identity.revision` |
 | Artifact | basename of top-level `artifact_path` |
