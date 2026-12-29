@@ -1969,7 +1969,9 @@ def vuln_score(rows: list[dict]) -> dict:
         "outcomes": {key: outcomes[key] for key in ("tp", "fn", "fp", "tn")},
         "tpr": tpr,
         "tnr": tnr,
-        "score": None if tpr is None or tnr is None else tpr + tnr - 1,
+        # One division, so that equal outcomes give the same float.
+        "score": None if tpr is None or tnr is None else (
+            (outcomes["tp"] * fake + cleared * real - real * fake) / (real * fake)),
         "interval": interval,
         "exact_cwe": sum(1 for row in rows if row.get("exact_cwe")),
         "by_category": {key: dict(value) for key, value in sorted(

@@ -26,19 +26,27 @@ def session(runtime="ollama", tag="model-a", identity="a", artifact="s1.json"):
                               "report_decode_tokens_per_second": 30.0}}}
 
 
-def capability(runtime="ollama", tag="model-a", identity="a", artifact="c1.json"):
+def aptitude(vuln):
+    return {"scored": True, "vuln_score": vuln, "interval": [vuln - 0.3, vuln + 0.3],
+            "sound_samples": 8, "judged_samples": 8,
+            "vuln_cases": {"real": {"cases": 40, "reported": 40, "unjudged": 0},
+                           "safe": {"cases": 40, "reported": 16, "unjudged": 3}}}
+
+
+def capability(runtime="ollama", tag="model-a", identity="a", artifact="c1.json", aptitude=None):
     return {"runtime": runtime, "tag": tag, "model_identity": identity, "artifact": artifact,
             "protocol": "capability-v4", "status": "passed", "failed_checks": [], "halted": False,
             "identity_check": "passed", "reasoning": "passed", "features": {},
             "unaided_document": None, "schema_enforcement": "advisory", "clean_rate": None,
-            "audit_aptitude": {"scored": False}}
+            "audit_aptitude": aptitude or {"scored": False}}
 
 
 def record(status="passed", publishable=True, optimal=1, protocol="audit-v4"):
     return {
         "role": "audit", "tier": "MoE", "engine": "llama.cpp", "campaign": True,
         "note": None,
-        "capability": {"status": status},
+        "capability": {"status": status, "protocol": "capability-v4",
+                       "audit_aptitude": {"scored": True, "vuln_score": 0.5}},
         "session": {"publishable": publishable, "optimal_streams": optimal,
                     "protocol": protocol},
     }
@@ -98,14 +106,14 @@ class ResultsRecordTest(unittest.TestCase):
 
     def test_render_labels_runtimes_and_marks_an_allocation(self):
         self.run_import("session", session())
-        profiles, _ = self.run_import("capability", capability())
+        profiles, _ = self.run_import("capability", capability(aptitude=aptitude(0.5)))
         profiles["ollama/model-a"].update(role="audit", tier="MoE", engine="llama.cpp",
                                           campaign=True)
         results_record.save(self.here, "hw", {"profiles": profiles})
         text = results_record.pages(self.here)[self.here / "hw.md"]
         row = next(line for line in text.splitlines() if line.startswith("| 1 |"))
         self.assertIn("| Ollama |", row)
-        self.assertIn("| 4.00 @1x |", row)
+        self.assertIn("| 1.0 @1x | 1.0 | 4.00 @1x | 4.00 |", row)
         self.assertIn("131,072 allocated", text)
         self.assertIn("| `model-a` | yes |", text)
         self.assertIn("<details>", text)
@@ -113,7 +121,8 @@ class ResultsRecordTest(unittest.TestCase):
     def test_a_row_shows_the_engine_version_it_ran_on(self):
         version = "3ac9b79bea2dbd8375c47ddf347fe35535197038"
         self.run_import("session", {**session(), "runtime_version": "0.40.19"})
-        profiles, _ = self.run_import("capability", {**capability(), "runtime_version": f"{version}-2"})
+        profiles, _ = self.run_import("capability", {**capability(aptitude=aptitude(0.5)),
+                                                       "runtime_version": f"{version}-2"})
         profiles["ollama/model-a"].update(role="audit", tier="MoE", engine="llama.cpp",
                                           campaign=True)
         results_record.save(self.here, "hw", {"profiles": profiles})
@@ -175,22 +184,35 @@ def ranked_entry(rate, low, high, vuln=0.5, rate_1x=None, optimal=1):
     if optimal != 1:
         streams[str(optimal)] = {**streams["1"], "sessions_per_hour": rate,
                                  "sessions_per_hour_range": [low, high]}
-    aptitude = {"scored": True, "vuln_score": vuln, "interval": [vuln - 0.3, vuln + 0.3],
-                "sound_samples": 8, "judged_samples": 8,
-                "vuln_cases": {"real": {"cases": 40, "reported": 40, "unjudged": 0},
-                               "safe": {"cases": 40, "reported": 16, "unjudged": 3}}}
     return {**record(), "session": {**session(), "streams": streams, "optimal_streams": optimal},
-            "capability": {**capability(), "audit_aptitude": aptitude}}
+            "capability": capability(aptitude=aptitude(vuln))}
 
 
 class RenderTest(unittest.TestCase):
-    def test_a_row_whose_range_reaches_the_one_above_ties_with_it(self):
-        profiles = {"ollama/a": ranked_entry(10.0, 9.5, 10.5),
-                    "ollama/b": ranked_entry(9.6, 9.0, 9.8),
-                    "ollama/c": ranked_entry(5.0, 4.9, 5.1)}
+    def ranks(self, profiles):
         lines = results_record.audit_table(RUNTIMES, profiles)
-        ranks = [line.split(" | ")[0] for line in lines if line.startswith("| ") and "`" in line][:3]
-        self.assertEqual(ranks, ["| 1", "| =1", "| 3"])
+        return [line.split(" | ")[1] for line in lines if line.startswith(tuple(
+            f"| {rank} |" for rank in range(1, 9)))]
+
+    def test_rows_rank_by_sessions_times_the_score_squared(self):
+        profiles = {"ollama/fast": ranked_entry(30.0, 29.0, 31.0, vuln=0.5),
+                    "ollama/sound": ranked_entry(10.0, 9.0, 11.0, vuln=1.0),
+                    "ollama/harmful": ranked_entry(90.0, 89.0, 91.0, vuln=-0.5)}
+        self.assertEqual(self.ranks(profiles), ["`sound`", "`fast`", "`harmful`"])
+        self.assertEqual(results_record.weighted(profiles["ollama/fast"], 1), 7.5)
+        self.assertEqual(results_record.weighted(profiles["ollama/harmful"], 1), 0)
+
+    def test_equal_scores_of_different_float_digits_show_and_weigh_the_same(self):
+        low = ranked_entry(10.0, 9.0, 11.0, vuln=0.9249999999999998)
+        high = ranked_entry(10.0, 9.0, 11.0, vuln=0.925)
+        self.assertEqual(results_record.weighted(low, 1), results_record.weighted(high, 1))
+        self.assertEqual(results_record.score(low["capability"])[:5],
+                         results_record.score(high["capability"])[:5])
+
+    def test_a_passed_row_without_a_score_does_not_rank(self):
+        entry = {**ranked_entry(10.0, 9.0, 11.0), "capability": capability()}
+        self.assertFalse(results_record.ranked(entry))
+        self.assertEqual(results_record.why_not_ranked(entry), "vuln score: not scored")
 
     def test_a_row_that_cannot_rank_says_why(self):
         failed = ranked_entry(20.0, 19.0, 21.0)
@@ -200,39 +222,34 @@ class RenderTest(unittest.TestCase):
         self.assertIn("| `a` | Ollama | 20.00 @1x | Capability Check failed (clean_rate) |",
                       lines)
 
-    def test_an_interactive_row_shows_the_audit_columns_unranked(self):
+    def test_interactive_rows_are_ordered_at_one_stream(self):
         good = {**ranked_entry(10.0, 9.0, 11.0, rate_1x=6.0, optimal=4), "role": "interactive"}
         failed = {**ranked_entry(20.0, 19.0, 21.0), "role": "interactive",
                   "capability": {**capability(), "status": "failed"}}
-        lines = results_record.interactive_table(RUNTIMES, {"ollama/a": good, "ollama/b": failed})
-        self.assertEqual(lines[0], "| Profile | Runtime | Tier | Sessions/h | Range | 1x | "
-                                   "Vulns found | False alarms | Vuln score [95% CI] | "
-                                   "Measured |")
-        self.assertEqual(lines[2], "| `a` | Ollama | MoE | 10.00 @4x | 9.00-11.00 | 6.00 | "
-                                   "40/40 (100%) | 16/40 (40%), 3 unjudged | "
-                                   "+0.50 [+0.20, +0.80] | -- |")
-        self.assertIn("| 20.00 @1x | 19.00-21.00 | 20.00 | -- | -- | not scored |", lines[3])
+        lines = results_record.interactive_table(RUNTIMES, {"ollama/b": failed, "ollama/c": good})
+        self.assertEqual(lines[0], "| # | Profile | Runtime | `score^2*s/h` 1x | Sessions/h 1x | "
+                                   "Vuln score [95% CI] | Vulns found | False alarms |")
+        self.assertEqual(lines[2:4], [
+            "| 1 | `c` | Ollama | 1.5 | 6.00 | +0.50 [+0.20, +0.80] | 40/40 | 16/40 |",
+            "| -- | `b` | Ollama | -- | 20.00 | not scored | -- | -- |"])
+        self.assertIn("| `c` | MoE | 9.00-11.00 | 0/40 | 3/40 | -- |", lines)
 
-    def test_picks_follow_rate_range_and_score(self):
-        profiles = {"ollama/fast": ranked_entry(30.0, 29.0, 31.0, vuln=0.3, rate_1x=12.0,
+    def test_picks_take_the_best_stream_count_and_one_stream(self):
+        profiles = {"ollama/many": ranked_entry(30.0, 29.0, 31.0, vuln=0.8, rate_1x=5.0,
                                                 optimal=4),
-                    "ollama/near": ranked_entry(29.5, 28.0, 30.0, vuln=0.3),
-                    "ollama/good": ranked_entry(8.0, 7.0, 9.0, vuln=0.8)}
-        text = " ".join(results_record.picks(RUNTIMES, profiles))
-        self.assertIn("parallel:** `fast` (Ollama), 30.00 sessions/h at 4", text)
-        self.assertIn("range: `near` (Ollama)", text)
-        self.assertIn("fastest:** `near` (Ollama), 29.50", text)
-        self.assertIn("score:** `good` (Ollama), +0.80", text)
+                    "ollama/fast": ranked_entry(29.0, 28.0, 30.0, vuln=0.3),
+                    "ollama/one": ranked_entry(8.0, 7.0, 9.0, vuln=0.9)}
+        text = " ".join(" ".join(results_record.picks(RUNTIMES, profiles)).split())
+        self.assertIn("parallel:** `many` (Ollama), `score^2*s/h` 19.2 at 4 streams.", text)
+        self.assertIn("at a time:** `one` (Ollama), `score^2*s/h` 6.5 at one stream.", text)
 
-    def test_a_score_of_an_older_protocol_is_never_shown_or_picked(self):
+    def test_a_score_of_an_older_protocol_is_never_shown_or_ranked(self):
         old = ranked_entry(8.0, 7.0, 9.0, vuln=0.8)
         old["capability"]["protocol"] = "capability-v3"
-        profiles = {"ollama/old": old, "ollama/new": ranked_entry(5.0, 4.0, 6.0, vuln=0.3)}
-        self.assertTrue(results_record.ranked(old))
+        self.assertFalse(results_record.ranked(old))
         self.assertEqual(results_record.score(old["capability"]), "re-measure")
         self.assertEqual(results_record.flagged(old["capability"], "safe"), "--")
-        text = " ".join(results_record.picks(RUNTIMES, profiles))
-        self.assertIn("score:** `new` (Ollama), +0.30", text)
+        self.assertEqual(results_record.why_not_ranked(old), "vuln score: re-measure")
 
     def test_exceptions_name_only_what_is_not_a_plain_pass(self):
         plain = {**capability(), "features": {"json_schema": "supported"}}

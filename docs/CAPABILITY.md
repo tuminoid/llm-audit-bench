@@ -15,7 +15,10 @@ agent tool loops; published claims describe the base checkpoint, never a
 quantization or prune of it. Audit aptitude needs no such claim: it is
 measured on the served artifact itself.
 
-Capability results never rank model quality or serving performance. Raw JSON
+The verdict and fitness never rank a model. The vulnerability identification
+score does, together with the session rate: `results_record.py` orders a
+results page by `score^2*s/h`, sessions/hour times the score squared, with a
+score below zero counted as zero. Raw JSON
 lives under `${XDG_STATE_HOME:-~/.local/state}/capability-check/`, or the
 directory named by `CAPABILITY_OUTPUT_DIR`.
 
