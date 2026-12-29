@@ -24,8 +24,10 @@ workloads. Two instruments, one target: any OpenAI-compatible endpoint.
 
 AuditBench does not score answer quality, and fitness never ranks models: it
 passes or fails them. The vulnerability identification score is recorded
-beside the verdict, not a ranking. Benchmark rates and capability verdicts
-are different facts; keep them separate.
+beside the verdict and never decides it. Results pages rank by
+`score^2*s/h`, sessions/hour times that score squared, and show both numbers
+beside it. Benchmark rates and capability verdicts are different facts; keep
+them separate.
 
 ## What the endpoint must provide
 

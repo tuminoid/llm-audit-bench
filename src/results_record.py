@@ -158,13 +158,12 @@ def best(session: dict) -> float | None:
     return session["streams"][str(optimal)]["sessions_per_hour"] if optimal else None
 
 
-def spread(session: dict, count) -> tuple[float, float] | None:
-    """The measured sessions/h range at one stream count, else its median twice."""
-    section = session["streams"].get(str(count)) if count else None
-    if not section:
+def weighted(record: dict, count) -> float | None:
+    """score^2*s/h at one stream count: sessions/h times the vuln score squared."""
+    section = record["session"]["streams"].get(str(count))
+    if not section or not scored(record.get("capability")):
         return None
-    rate = section["sessions_per_hour"]
-    return tuple(section.get("sessions_per_hour_range") or (rate, rate))
+    return max(vuln_score(record["capability"]), 0) ** 2 * section["sessions_per_hour"]
 
 
 def range_text(session: dict, count) -> str:
@@ -184,13 +183,18 @@ def measured(row: dict) -> str:
 def ranked(record: dict) -> bool:
     session, capability = record.get("session"), record.get("capability")
     return bool(session and capability and capability["status"] == "passed"
-                and session["protocol"] in PARTS
+                and session["protocol"] in PARTS and scored(capability)
                 and session["publishable"] and session["optimal_streams"])
 
 
 def scored(capability: dict | None) -> bool:
     return bool(capability and capability["protocol"] in PARTS
                 and capability["audit_aptitude"].get("scored"))
+
+
+def vuln_score(capability: dict) -> float:
+    """The score without its last float digits, so that equal scores tie."""
+    return round(capability["audit_aptitude"]["vuln_score"], 6)
 
 
 def score(capability: dict | None) -> str:
@@ -202,18 +206,16 @@ def score(capability: dict | None) -> str:
     if capability["protocol"] not in PARTS:
         return "re-measure"
     low, high = aptitude["interval"]
-    return f"{aptitude['vuln_score']:+.2f} [{low:+.2f}, {high:+.2f}]"
+    return f"{vuln_score(capability):+.2f} [{low:+.2f}, {high:+.2f}]"
 
 
-def flagged(capability: dict | None, side: str) -> str:
+def flagged(capability: dict | None, side: str, field: str = "reported") -> str:
     """Of one side's cases how many the model reported: the vulnerabilities
-    it found ("real") or its false alarms ("safe")."""
+    it found ("real") or its false alarms ("safe"); or how many are unjudged."""
     if not scored(capability):
         return "--"
     counts = capability["audit_aptitude"]["vuln_cases"][side]
-    share = 100 * counts["reported"] / counts["cases"]
-    return (f"{counts['reported']}/{counts['cases']} ({share:.0f}%)"
-            + (f", {counts['unjudged']} unjudged" if counts["unjudged"] else ""))
+    return f"{counts[field]}/{counts['cases']}"
 
 
 def table(headers: list[str], rows: list[list[str]]) -> list[str]:
@@ -226,7 +228,8 @@ def details(summary: str, lines: list[str]) -> list[str]:
     return ["", "<details>", f"<summary>{summary}</summary>", "", *lines, "", "</details>"]
 
 
-NUMERIC = {"#", "Context", "Slots", "KV pool", "Sessions/h", "1x", "Out tok/session",
+NUMERIC = {"#", "Context", "Slots", "KV pool", "`score^2*s/h`", "`score^2*s/h` 1x",
+           "Sessions/h", "Sessions/h 1x", "Vulns found", "False alarms", "Out tok/session",
            "Prefill tok/s", "Report decode tok/s"}
 
 
@@ -265,7 +268,9 @@ def why_not_ranked(record: dict) -> str:
         return f"measured under {session['protocol']}; re-measure"
     if not session["publishable"]:
         return "not publishable (" + (", ".join(session["publication_reasons"]) or "provenance") + ")"
-    return "no stream count completed 3/4 of its sessions"
+    if not session["optimal_streams"]:
+        return "no stream count completed 3/4 of its sessions"
+    return f"vuln score: {score(capability)}"
 
 
 def operating_point(session: dict) -> str:
@@ -287,8 +292,16 @@ def session_details(names: dict, keys: list[str], profiles: dict) -> list[str]:
               at_1x(profiles[key]["session"], "prefill_tokens_per_second", 1),
               at_1x(profiles[key]["session"], "report_decode_tokens_per_second", 1),
               reference(profiles[key]["session"])] for key in with_session]
+    runs = [[name(key), profiles[key]["tier"],
+             range_text(profiles[key]["session"], profiles[key]["session"]["optimal_streams"]),
+             flagged(profiles[key].get("capability"), "real", "unjudged"),
+             flagged(profiles[key].get("capability"), "safe", "unjudged"),
+             measured(profiles[key]["session"])] for key in with_session]
     evidence = [[name(key), f"`{profiles[key]['session']['artifact']}`"] for key in with_session]
-    return (details("Model, operating point and completed sessions", table(
+    return (details("Tier, measured range, unjudged cases and date", table(
+                ["Profile", "Tier", "Sessions/h range", "Unjudged real", "Unjudged safe",
+                 "Measured"], runs))
+            + details("Model, operating point and completed sessions", table(
                 ["Profile", "Model", "Engine", "Context", "Slots", "KV pool", "Complete"], point))
             + details("Rates at one stream", table(
                 ["Profile", "Out tok/session", "Prefill tok/s", "Report decode tok/s",
@@ -296,34 +309,36 @@ def session_details(names: dict, keys: list[str], profiles: dict) -> list[str]:
             + details("Session JSON per row", table(["Profile", "Session JSON"], evidence)))
 
 
-RESULT_HEADERS = ["Profile", "Runtime", "Tier", "Sessions/h", "Range", "1x",
-                  "Vulns found", "False alarms", "Vuln score [95% CI]", "Measured"]
+SCORE_HEADERS = ["Vuln score [95% CI]", "Vulns found", "False alarms"]
 
 
-def result_cells(names: dict, key: str, record: dict) -> list[str]:
-    """One profile's RESULT_HEADERS cells, the same in the audit and interactive tables."""
-    session = record["session"]
-    return [name(key), engine(names, key, session), record["tier"], operating_point(session),
-            range_text(session, session["optimal_streams"]),
-            at_1x(session, "sessions_per_hour", 2), flagged(record.get("capability"), "real"),
-            flagged(record.get("capability"), "safe"), score(record.get("capability")),
-            measured(session)]
+def score_cells(record: dict) -> list[str]:
+    capability = record.get("capability")
+    return [score(capability), flagged(capability, "real"), flagged(capability, "safe")]
+
+
+def by_weight(keys: list[str], profiles: dict, count_of) -> list[str]:
+    """Highest score^2*s/h first, the rows without one last."""
+    def order(key: str) -> tuple:
+        value = weighted(profiles[key], count_of(key))
+        return value is None, -(value or 0), key
+    return sorted(keys, key=order)
 
 
 def audit_table(names: dict, profiles: dict) -> list[str]:
+    def optimal(key: str) -> int:
+        return profiles[key]["session"]["optimal_streams"]
+
     keys = [key for key, record in profiles.items() if record["role"] == "audit"]
-    order = sorted((key for key in keys if ranked(profiles[key])),
-                   key=lambda key: (-best(profiles[key]["session"]), key))
-    rows, rank, previous = [], 0, None
-    for index, key in enumerate(order, 1):
-        session = profiles[key]["session"]
-        bounds = spread(session, session["optimal_streams"])
-        # A row whose measured range reaches the one above it ties with it.
-        tie = previous is not None and bounds[1] >= previous[0]
-        rank = rank if tie else index
-        previous = bounds
-        rows.append([f"={rank}" if tie else str(rank), *result_cells(names, key, profiles[key])])
-    lines = table(["#", *RESULT_HEADERS], rows)
+    order = by_weight([key for key in keys if ranked(profiles[key])], profiles, optimal)
+    rows = [[str(rank), name(key), engine(names, key, profiles[key]["session"]),
+             f"{number(weighted(profiles[key], optimal(key)), 1)} @{optimal(key)}x",
+             number(weighted(profiles[key], 1), 1), operating_point(profiles[key]["session"]),
+             at_1x(profiles[key]["session"], "sessions_per_hour", 2),
+             *score_cells(profiles[key])] for rank, key in enumerate(order, 1)]
+    lines = table(["#", "Profile", "Runtime", "`score^2*s/h`", "`score^2*s/h` 1x",
+                   "Sessions/h", "Sessions/h 1x", *SCORE_HEADERS],
+                  rows) if rows else ["No ranked profile yet."]
     rest = sorted(key for key in keys if not ranked(profiles[key]))
     if rest:
         lines += ["", "Not ranked:", ""] + table(
@@ -335,67 +350,37 @@ def audit_table(names: dict, profiles: dict) -> list[str]:
 
 
 def interactive_table(names: dict, profiles: dict) -> list[str]:
-    keys = sorted(key for key, record in profiles.items()
-                  if record["role"] == "interactive" and record.get("session"))
-    rows = [result_cells(names, key, profiles[key]) for key in keys]
-    return (table(RESULT_HEADERS, rows)
+    """The interactive profiles at one stream, the way they are used."""
+    keys = by_weight([key for key, record in profiles.items()
+                      if record["role"] == "interactive" and record.get("session")],
+                     profiles, lambda key: 1)
+    rows = [[str(place) if weighted(profiles[key], 1) is not None else "--", name(key),
+             engine(names, key, profiles[key]["session"]), number(weighted(profiles[key], 1), 1),
+             at_1x(profiles[key]["session"], "sessions_per_hour", 2),
+             *score_cells(profiles[key])] for place, key in enumerate(keys, 1)]
+    return (table(["#", "Profile", "Runtime", "`score^2*s/h` 1x", "Sessions/h 1x",
+                   *SCORE_HEADERS], rows)
             + session_details(names, keys, profiles) + notes(keys, profiles))
 
 
 def picks(names: dict, profiles: dict) -> list[str]:
-    """The rule-made picks for three ways of using the hardware.
-
-    Each takes the ranked rows only; a rate pick names the rows whose
-    measured range reaches the winner's, a score pick the rows tied on it.
-    """
+    """The rule-made picks: the ranked rows' highest score^2*s/h, at each
+    row's best stream count and at one stream."""
     keys = [key for key, record in profiles.items() if record["role"] == "audit" and ranked(record)]
     if not keys:
         return ["No ranked profile yet."]
 
-    def who(key: str) -> str:
-        return f"{name(key)} ({label(names, key)})"
+    def pick(use: str, count_of) -> str:
+        top = by_weight(keys, profiles, count_of)[0]
+        count = count_of(top)
+        value = number(weighted(profiles[top], count), 1)
+        return (f"**{use}:** {name(top)} ({label(names, top)}), `score^2*s/h` {value} at "
+                + ("one stream." if count == 1 else f"{count} streams."))
 
-    def rate_pick(count_of) -> tuple[str, list[str]]:
-        candidates = [key for key in keys if spread(profiles[key]["session"], count_of(key))]
-        top = max(candidates, key=lambda key: (
-            profiles[key]["session"]["streams"][str(count_of(key))]["sessions_per_hour"], key))
-        low = spread(profiles[top]["session"], count_of(top))[0]
-        near = sorted(key for key in candidates if key != top
-                      and spread(profiles[key]["session"], count_of(key))[1] >= low)
-        return top, near
-
-    def also(near: list[str]) -> str:
-        return f"; within its measured range: {', '.join(who(key) for key in near)}" if near else ""
-
-    def optimal(key: str) -> int:
-        return profiles[key]["session"]["optimal_streams"]
-
-    def value(key: str) -> float:
-        return profiles[key]["capability"]["audit_aptitude"]["vuln_score"]
-
-    def one(key: str) -> float:
-        return profiles[key]["session"]["streams"].get("1", {}).get("sessions_per_hour") or 0
-
-    def rate_at_1x(key: str) -> str:
-        return f"{at_1x(profiles[key]['session'], 'sessions_per_hour', 2)} sessions/h at one stream"
-
-    items = []
-    top, near = rate_pick(optimal)
-    items.append(f"**Many agents in parallel:** {who(top)}, {number(best(profiles[top]['session']), 2)}"
-                 f" sessions/h at {optimal(top)} streams{also(near)}.")
-    top, near = rate_pick(lambda key: 1)
-    items.append(f"**One agent at a time, fastest:** {who(top)}, {rate_at_1x(top)}{also(near)}.")
-    graded = [key for key in keys if scored(profiles[key].get("capability"))]
-    if graded:
-        top = max(graded, key=lambda key: (value(key), one(key), key))
-        tied = sorted(key for key in graded if key != top and value(key) == value(top))
-        items.append(f"**One agent at a time, best audit score:** {who(top)}, "
-                     f"{score(profiles[top]['capability'])} with "
-                     f"{flagged(profiles[top]['capability'], 'real')} vulnerabilities found and "
-                     f"{flagged(profiles[top]['capability'], 'safe')} false alarms, "
-                     f"{rate_at_1x(top)}"
-                     + (f"; same score: {', '.join(who(key) for key in tied)}" if tied else "")
-                     + ".")
+    items = [pick("Many agents in parallel",
+                  lambda key: profiles[key]["session"]["optimal_streams"])]
+    if any(weighted(profiles[key], 1) is not None for key in keys):
+        items.append(pick("One agent at a time", lambda key: 1))
     return [textwrap.fill(item, 79, initial_indent="- ", subsequent_indent="  ",
                           break_on_hyphens=False) for item in items]
 
